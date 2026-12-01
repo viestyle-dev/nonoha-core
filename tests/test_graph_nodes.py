@@ -1039,7 +1039,7 @@ def test_the_proxys_ports_keep_their_dispatch_flags_while_the_target_lacks_them(
     flow.add_graph(target)
     main, _, proxy, _ = build_main(flow)
     # As a loader keeps what a definition stores for a port the target does not have (yet)
-    main.keep_input_dispatch_flags("proxy_1", "more", [True])
+    main.keep_missing_input_flags("proxy_1", "more", [True])
     flow.add_graph(main)
     proxy.inputs["in"].dispatch_flags = [True]
 
@@ -1107,7 +1107,7 @@ def test_another_target_with_a_port_the_proxy_lost_gives_its_edges_and_flags_bac
 
     assert [(key, edge.valid) for key, edge in main._edges.items()] == [(("Send_1.out", "proxy_1.a"), True)]
     assert proxy.inputs["a"].dispatch_flags == [True]
-    assert main.read_kept_input_dispatch_flags("proxy_1") is None
+    assert main.read_missing_input_flags("proxy_1") is None
 
 
 def test_another_target_without_a_port_drops_its_edges_and_flags_for_good():
@@ -1132,13 +1132,13 @@ def test_another_target_without_a_port_drops_its_edges_and_flags_for_good():
 
     assert list(main.get_edges()) == []
     assert proxy.inputs["a"].dispatch_flags == [False]  # nothing was kept for it
-    assert main.read_kept_input_dispatch_flags("proxy_1") is None
+    assert main.read_missing_input_flags("proxy_1") is None
 
 
 def test_another_target_keeps_an_edge_into_a_value_beyond_a_port_both_have():
     f64 = PortValueType(DataType.Float64)
     flow = BaseNodeFlow()
-    flow.add_graph(_ported_graph("first", ["x"], []))
+    flow.add_graph(_ported_graph("first", ["x", "w"], []))
     flow.add_graph(_ported_graph("second", ["x"], []))
     main = BaseNodeGraph("main", {})
     main.set_parent_flow(flow)
@@ -1146,12 +1146,20 @@ def test_another_target_keeps_an_edge_into_a_value_beyond_a_port_both_have():
     proxy = GraphProxyNode("proxy_1")
     main.add_node(proxy)
     proxy.set_properties({"graph_name": "first"})
-    main.add_invalid_edge("Send_1.out", "proxy_1.x.5")  # as a loader keeps it
+    # As a loader keeps them: a value the port does not have, and values
+    # written as no value is, at a port both targets have and at one the
+    # other target does not have
+    for value_name in ("x.5", "x.01", "x.y", "w.3"):
+        main.add_invalid_edge("Send_1.out", f"proxy_1.{value_name}")
     flow.add_graph(main)
 
     proxy.set_properties({"graph_name": "second"})
 
-    assert list(main.get_edges()) == [("Send_1.out", "proxy_1.x.5")]
+    assert list(main.get_edges()) == [
+        ("Send_1.out", "proxy_1.x.5"),
+        ("Send_1.out", "proxy_1.x.01"),
+        ("Send_1.out", "proxy_1.x.y"),
+    ]
     main.remove_node("proxy_1")
     assert list(main.get_edges()) == []
 

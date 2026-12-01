@@ -297,8 +297,8 @@ its edges as invalid edges and its dispatch flags with the graph, a port
 that comes takes the dispatch flags kept for it (when it has as many values)
 and makes the invalid edges at it deliver again. A loader keeps the flags a
 definition stores for a port the node does not have with
-`keep_input_dispatch_flags`; who writes the node's definition reads them
-with `read_kept_input_dispatch_flags`.
+`keep_missing_input_flags`; who writes the node's definition reads them
+with `read_missing_input_flags`.
 
 ## Type System
 

@@ -17,7 +17,7 @@ from nonoha_core.node import (
     replace_node_output_port,
 )
 from nonoha_core.port import StaticTypeInputPort, StaticTypeOutputPort
-from nonoha_core.data_type import DataType, PortValueType, PropertyDataType
+from nonoha_core.data_type import DataType, PortValueType, PropertyDataType, name_to_port_value_type
 
 
 def test_node_creation():
@@ -567,12 +567,12 @@ def test_a_port_that_goes_and_comes_takes_back_its_flags_and_its_edges():
     remove_node_input_port(snk, "in")
     assert "in" not in snk.inputs
     assert [edge.valid for edge in graph._edges.values()] == [False]
-    assert graph.read_kept_input_dispatch_flags("snk") == {"in": [True, False]}
+    assert graph.read_missing_input_flags("snk") == {"in": [True, False]}
     back = StaticTypeInputPort("in", [f32, f32])
     add_node_input_port(snk, back)
 
     assert back.dispatch_flags == [True, False]
-    assert graph.read_kept_input_dispatch_flags("snk") is None
+    assert graph.read_missing_input_flags("snk") is None
     assert [edge.valid for edge in graph._edges.values()] == [True]
     assert float(back.values_store[0][0]) == 4.0
     assert persist.edge_writes == 0
@@ -583,17 +583,17 @@ def test_a_port_takes_the_flags_a_loader_kept_for_it_when_it_has_as_many_values(
     graph = BaseNodeGraph("g", {})
     snk = SinkNode("snk", [f32])
     graph.add_node(snk)
-    graph.keep_input_dispatch_flags("snk", "more", [True, False])  # stored for a port the node does not have
-    graph.keep_input_dispatch_flags("snk", "off", [False])  # all off: not kept, as not stored
+    graph.keep_missing_input_flags("snk", "more", [True, False])  # stored for a port the node does not have
+    graph.keep_missing_input_flags("snk", "off", [False])  # all off: not kept, as not stored
 
-    assert graph.read_kept_input_dispatch_flags("snk") == {"more": [True, False]}
+    assert graph.read_missing_input_flags("snk") == {"more": [True, False]}
     add_node_input_port(snk, StaticTypeInputPort("off", [f32]))
     other_count = StaticTypeInputPort("more", [f32])
     add_node_input_port(snk, other_count)
     assert other_count.dispatch_flags == [False]  # another number of values: not taken, and gone
-    assert graph.read_kept_input_dispatch_flags("snk") is None
+    assert graph.read_missing_input_flags("snk") is None
 
-    graph.keep_input_dispatch_flags("snk", "late", [False, True])
+    graph.keep_missing_input_flags("snk", "late", [False, True])
     remove_node_input_port(snk, "more")
     late = StaticTypeInputPort("late", [f32, f32])
     add_node_input_port(snk, late)
@@ -906,7 +906,7 @@ def test_removing_the_edges_of_a_node_input_removes_one_into_a_value_it_does_not
     assert list(graph.get_edges()) == []
 
 
-# --- edges at a port a node does not have ---
+# --- what a graph keeps for ports a node does not have ---
 
 
 class LoopNode(BaseNode):
@@ -980,18 +980,28 @@ def test_an_edge_whose_source_is_gone_goes_with_the_node_after_its_port_got_fewe
     assert list(graph.get_edges()) == []
 
 
+def test_an_edge_into_a_value_the_port_no_longer_has_goes_with_the_node():
+    f32 = PortValueType(DataType.Float32)
+    graph, src, snk = _make_graph_with_edge(f32, [f32, f32], target_port_value_name="in.1")
+
+    replace_node_input_port(snk, snk._input, StaticTypeInputPort("in", [f32]), snk._on_input)
+    graph.remove_node("snk")
+
+    assert list(graph.get_edges()) == []
+
+
 def test_a_node_that_takes_its_port_away_takes_the_ports_edges_and_kept_flags():
     f32 = PortValueType(DataType.Float32)
     graph, src, snk = _make_graph_with_edge(f32, [f32, f32], target_port_value_name="in.0")
     graph.add_invalid_edge("src.out", "snk.in.4")
     graph.add_invalid_edge("src.out", "snk.other")
-    graph.keep_input_dispatch_flags("snk", "other", [True])
+    graph.keep_missing_input_flags("snk", "other", [True])
 
     graph.disconnect_all_from_node_input("snk", "in")
     graph.disconnect_all_from_node_input("snk", "other")  # a port the node does not have
 
     assert list(graph.get_edges()) == []
-    assert graph.read_kept_input_dispatch_flags("snk") is None
+    assert graph.read_missing_input_flags("snk") is None
 
 
 def test_a_value_number_is_written_as_a_number_is():
@@ -1030,7 +1040,7 @@ def test_a_new_node_under_the_name_of_a_removed_one_takes_nothing_kept_for_it():
     f32 = PortValueType(DataType.Float32)
     graph = BaseNodeGraph("g", {})
     graph.add_node(SinkNode("snk", [f32]))
-    graph.keep_input_dispatch_flags("snk", "more", [True])
+    graph.keep_missing_input_flags("snk", "more", [True])
     graph.add_invalid_edge("src.out", "snk.more")
 
     graph.remove_node("snk")
@@ -1040,5 +1050,69 @@ def test_a_new_node_under_the_name_of_a_removed_one_takes_nothing_kept_for_it():
     add_node_input_port(again, more)
 
     assert more.dispatch_flags == [False] and list(graph.get_edges()) == []
-    assert graph.read_kept_input_dispatch_flags("snk") is None
+    assert graph.read_missing_input_flags("snk") is None
+
+
+def test_keys_that_name_no_value_of_a_port_that_came_back_go_with_the_node():
+    f32 = PortValueType(DataType.Float32)
+    graph, src, snk = _make_graph_with_edge(f32, [f32, f32], target_port_value_name="in.0")
+    # As a loader keeps them: written as no value is, or beyond the port's values
+    for value_name in ("in.01", "in.x", "in.0.1", "in.5"):
+        graph.add_invalid_edge("src.out", f"snk.{value_name}")
+    port = snk.inputs["in"]
+    remove_node_input_port(snk, "in")
+    add_node_input_port(snk, port)  # in.0 delivers again; the others still name no value it has
+
+    graph.remove_node("snk")
+
+    assert list(graph.get_edges()) == []
+
+
+class SameNameNode(BaseNode):
+    """Node with an input and an output of the same name."""
+
+    def __init__(self, name: str):
+        super().__init__(name, "SameName")
+        f32 = PortValueType(DataType.Float32)
+        self.inputs["x"] = StaticTypeInputPort("x", [f32])
+        self.outputs["x"] = StaticTypeOutputPort("x", [f32])
+
+
+def test_an_input_and_an_output_of_one_name_are_kept_apart():
+    f32 = PortValueType(DataType.Float32)
+    graph = BaseNodeGraph("g", {})
+    graph.add_node(SourceNode("src", f32))
+    node = SameNameNode("n")
+    graph.add_node(node)
+    snk = SinkNode("snk", [f32])
+    graph.add_node(snk)
+    graph.connect_nodes("src", "out", "n", "x")
+    graph.connect_nodes("n", "x", "snk", "in")
+    output = node.outputs["x"]
+    remove_node_input_port(node, "x")
+    remove_node_output_port(node, "x")
+
+    add_node_output_port(node, output)  # only the output comes back
+    output.dispatch([np.array([1.0], dtype=np.float32)])
+    graph.remove_node("n")
+
+    assert len(snk.received) == 1
+    assert list(graph.get_edges()) == []
+
+
+def test_a_key_kept_at_a_value_the_port_has_finds_its_edge_once():
+    f32 = PortValueType(DataType.Float32)
+    for take_away in ("port", "node"):
+        graph, src, snk = _make_graph_with_edge(f32, [f32, f32], target_port_value_name="in.0")
+        graph.add_node(SourceNode("vec", name_to_port_value_type("f32[3]")))
+        with pytest.raises(ValueError):
+            graph.connect_nodes("vec", "out", "snk", "in.1")
+        graph.add_invalid_edge("vec.out", "snk.in.1")  # the types do not fit: kept as a loader keeps it
+
+        if take_away == "port":
+            graph.disconnect_all_from_node_input("snk", "in")
+        else:
+            graph.remove_node("snk")
+
+        assert list(graph.get_edges()) == []
 

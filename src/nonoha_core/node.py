@@ -244,6 +244,18 @@ class Edge:
         self.valid = valid
 
 
+@dataclass(slots=True)
+class _MissingPortKeys:
+    """The keys of the edges at a node's ports (or values) it does not have,
+    as the graph's edge indexes hold them: the ports it has cannot name them.
+    May hold more than are missing (who uses them looks again)."""
+
+    # {node_name}.{port_name}: keys of BaseNodeGraph._source_port_to_edges
+    outputs: set[str] = field(default_factory=set)
+    # {node_name}.{port_name}(.{index}): keys of BaseNodeGraph._target_port_to_edges
+    inputs: set[str] = field(default_factory=set)
+
+
 class NodeGraphPersist(ABC):
 
     @property
@@ -349,12 +361,15 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         self._source_port_to_edges: dict[str, list[tuple[str, str]]] = {}
         self._target_port_to_edges: dict[str, list[tuple[str, str]]] = {}
 
-        # Of ports (or values) a node does not have, kept only where such a
-        # port comes about (see "edges at a port a node does not have"):
-        # node -> {(a source end, the end)}: every end of an edge record there
-        self._missing_port_ends: dict[str, set[tuple[bool, str]]] = {}
-        # node -> {input port -> its dispatch flags}
-        self._kept_input_flags: dict[str, dict[str, list[bool]]] = {}
+        # {node_name} -> _MissingPortKeys
+        # The keys of the edges at ports (or values) the node does not have,
+        # kept until the node goes or follows something else (see "what a
+        # graph keeps for ports a node does not have")
+        self._missing_port_keys: dict[str, _MissingPortKeys] = {}
+
+        # {node_name} -> {{port_name} -> dispatch_flags}
+        # The dispatch flags of input ports the node does not have (only with one on)
+        self._missing_input_flags: dict[str, dict[str, list[bool]]] = {}
 
         self._persist: TPersist | None = None
         self.parent_flow: "BaseNodeFlow | None" = None
@@ -642,7 +657,7 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             return
 
         # Its edges go, the invalid ones too: through the ports it has, then
-        # the ends kept of ports or values it does not have
+        # the keys kept of ports or values it does not have
         prefix = name + "."
         start = len(prefix)
         edge_keys: list[tuple[str, str]] = []
@@ -654,10 +669,14 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
                 if source_key.startswith(prefix) and source_key[start:] in node.outputs:
                     continue  # from an output of this node: found with the outputs
                 edge_keys.append(edge_key)
-        self._kept_input_flags.pop(name, None)
-        ends = self._missing_port_ends.pop(name, None)
-        if ends is not None:
-            edge_keys = list(dict.fromkeys(edge_keys + self._find_edges_at_ends(ends)))
+        self._missing_input_flags.pop(name, None)
+        missing = self._missing_port_keys.pop(name, None)
+        if missing is not None and (missing.outputs or missing.inputs):
+            for key in missing.outputs:
+                edge_keys += self._source_port_to_edges.get(key, ())
+            for key in missing.inputs:
+                edge_keys += self._target_port_to_edges.get(key, ())
+            edge_keys = list(dict.fromkeys(edge_keys))
         if edge_keys:
             self._disconnect(edge_keys)
 
@@ -991,22 +1010,22 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             if port is not None
             else []
         )
-        kept = self._kept_input_flags.get(node_name)
-        if kept:
-            kept.pop(node_port_name, None)
-            if not kept:
-                del self._kept_input_flags[node_name]
-        ends = self._missing_port_ends.get(node_name)
-        if ends:
+        flags = self._missing_input_flags.get(node_name)
+        if flags:
+            flags.pop(node_port_name, None)
+            if not flags:
+                del self._missing_input_flags[node_name]
+        missing = self._missing_port_keys.get(node_name)
+        if missing is not None and missing.inputs:
             # Edges into values the port does not have (or into the port that is gone)
             whole_port = f"{node_name}.{node_port_name}"
             one_value = whole_port + "."
-            at_port = [end for end in ends if not end[0] and (end[1] == whole_port or end[1].startswith(one_value))]
+            at_port = [key for key in missing.inputs if key == whole_port or key.startswith(one_value)]
             if at_port:
-                ends.difference_update(at_port)
-                if not ends:
-                    del self._missing_port_ends[node_name]
-                edge_keys = list(dict.fromkeys(edge_keys + self._find_edges_at_ends(at_port)))
+                missing.inputs.difference_update(at_port)
+                for key in at_port:
+                    edge_keys += self._target_port_to_edges.get(key, ())
+                edge_keys = list(dict.fromkeys(edge_keys))
         if edge_keys:
             self._disconnect(edge_keys)
 
@@ -1015,11 +1034,9 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         node takes the port away). The port may be gone already: then every
         edge from it is invalid."""
         source_key = f"{node_name}.{node_port_name}"
-        ends = self._missing_port_ends.get(node_name)
-        if ends:
-            ends.discard((True, source_key))
-            if not ends:
-                del self._missing_port_ends[node_name]
+        missing = self._missing_port_keys.get(node_name)
+        if missing is not None:
+            missing.outputs.discard(source_key)
         source_port = self._nodes[node_name].outputs.get(node_port_name)
         edge_keys = self._source_port_to_edges.pop(source_key, None)
         if not edge_keys:
@@ -1033,52 +1050,31 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         if self._persist is not None:
             self._persist.update_edges(self._edges)
 
-    # -- edges at a port a node does not have -------------------------------------------
+    # -- what a graph keeps for ports a node does not have -----------------------------
     #
-    # An edge whose port (or value) its node does not have is kept as an
-    # invalid edge, and the definition is not rewritten: the wiring is a rescue
-    # for when the port is back (a plugin's ports changed, the graph a node
-    # follows lost a port). Such a port comes about in three ways only, and
-    # there the graph keeps what it needs to find the edges again:
+    # A definition may name ports (or values) a node does not have: a plugin's
+    # ports changed, the graph a node follows lost a port. The graph keeps
+    # those parts of the definition in the node's place, as a rescue for when
+    # the port is back, and the definition is not rewritten: the edges there
+    # as invalid edges, and an input's dispatch flags (_missing_input_flags).
+    # Such a port comes about in three ways only, and there the graph keeps
+    # the keys to find those edges again (_missing_port_keys), so that nothing
+    # else has to look at every edge (a node that goes takes them with it):
     #
     # - an edge a loader cannot make (add_invalid_edge);
     # - a port that goes for a reason outside the node (keep_wiring_of_node_*);
     # - an input whose values become fewer (reconnect_edges_for_replaced_input).
     #
-    # It keeps the ends of the edges there (_missing_port_ends) and an input's
-    # dispatch flags (_kept_input_flags), so that nothing else has to look at
-    # every edge: a node that goes takes those edges with it. The ends are
-    # never too few, but may be more than there are: an end whose record went
-    # since, or whose port came back without the graph (a node assigns its own
-    # ports). Who uses them looks again (is the port there, is the value).
+    # The keys are never too few, but may be more than are missing: a key
+    # whose edge went since, or one at a port the node has (an edge that could
+    # not be made for its types, a port that came back without the graph: a
+    # node assigns its own ports). Who uses them looks again (is the port
+    # there, is the value).
     #
     # Among the edges of one source port, an edge that delivers again does so
     # as one connected at that moment (a port calls its subscribers in the
     # order they are held, and unsubscribing moves the last one into the gap):
     # the order of the definition is back when the graph is built again.
-
-    @classmethod
-    def _has_end(cls, node: BaseNode | None, is_source: bool, place: str) -> bool:
-        """Whether a node has the place an edge's end names (``place``: the end
-        without the node, "port" or "port.N"): the port, and for an input the
-        value."""
-        if node is None:
-            return False
-        if is_source:
-            return place in node.outputs
-        try:
-            port_name, value_index = cls._parse_port_value_name(place)
-        except ValueError:
-            return False
-        port = node.inputs.get(port_name)
-        return port is not None and (value_index is None or value_index < len(port.value_type_list))
-
-    def _find_edges_at_ends(self, ends: Iterable[tuple[bool, str]]) -> list[tuple[str, str]]:
-        """The edges at the given ends (an end whose edges went finds none)."""
-        edge_keys: list[tuple[str, str]] = []
-        for is_source, end in ends:
-            edge_keys += (self._source_port_to_edges if is_source else self._target_port_to_edges).get(end, ())
-        return edge_keys
 
     def _invalidate_edges(self, edge_keys: Iterable[tuple[str, str]]):
         for edge_key in edge_keys:
@@ -1117,59 +1113,55 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
     def keep_wiring_of_node_input(self, node_name: str, node_port_name: str):
         """A node's input port is about to go for a reason outside the node:
         its edges stay as invalid edges (valid or not, whatever their other
-        end), and the graph keeps their ends and the port's dispatch flags.
+        end), and the graph keeps their keys and the port's dispatch flags.
         Called while the port is still there."""
         port = self._nodes[node_name].inputs[node_port_name]
         edge_keys = self._find_edges_into_node_input(node_name, node_port_name, len(port.value_type_list))
         if edge_keys:
             self._invalidate_edges(edge_keys)
-            ends = self._missing_port_ends.setdefault(node_name, set())
+            missing = self._missing_port_keys.get(node_name)
+            if missing is None:
+                missing = self._missing_port_keys[node_name] = _MissingPortKeys()
             for edge_key in edge_keys:
-                ends.add((False, edge_key[1]))
+                missing.inputs.add(edge_key[1])
         if any(port.dispatch_flags):
             # (The port goes: its list is handed over)
-            self._kept_input_flags.setdefault(node_name, {})[node_port_name] = port.dispatch_flags
+            self._missing_input_flags.setdefault(node_name, {})[node_port_name] = port.dispatch_flags
 
     def keep_wiring_of_node_output(self, node_name: str, node_port_name: str):
         """A node's output port is about to go for a reason outside the node:
-        its edges stay as invalid edges and the graph keeps their end. Called
+        its edges stay as invalid edges and the graph keeps their key. Called
         while the port is still there."""
         source_key = f"{node_name}.{node_port_name}"
         edge_keys = self._source_port_to_edges.get(source_key)
         if edge_keys:
             self._invalidate_edges(edge_keys)
-            self._missing_port_ends.setdefault(node_name, set()).add((True, source_key))
+            missing = self._missing_port_keys.get(node_name)
+            if missing is None:
+                missing = self._missing_port_keys[node_name] = _MissingPortKeys()
+            missing.outputs.add(source_key)
 
     def restore_wiring_of_node_input(self, node_name: str, port: StaticTypeInputPort):
         """A node's input port came (back): it takes the dispatch flags kept
         for it when the number of values is the same, and the invalid edges
         into it deliver again where they can (each passes its source's latest
         values on). Called once the port is the node's."""
-        kept = self._kept_input_flags.get(node_name)
-        if kept is not None:
-            flags = kept.pop(port.name, None)
-            if not kept:
-                del self._kept_input_flags[node_name]
+        missing_flags = self._missing_input_flags.get(node_name)
+        if missing_flags is not None:
+            flags = missing_flags.pop(port.name, None)
+            if not missing_flags:
+                del self._missing_input_flags[node_name]
             if flags is not None and len(flags) == len(port.dispatch_flags):
                 port.dispatch_flags = flags
         value_count = len(port.value_type_list)
-        ends = self._missing_port_ends.get(node_name)
-        if ends:
-            # The ends at the port and at its values are not missing any more
+        missing = self._missing_port_keys.get(node_name)
+        if missing is not None and missing.inputs:
+            # The keys at the port and at its values are not missing any more
+            # (a key that writes a value otherwise, as "in.01", names none)
             whole_port = f"{node_name}.{port.name}"
-            node = self._nodes[node_name]
-            start = len(node_name) + 1
-            ends.difference_update(
-                [
-                    end
-                    for end in ends
-                    if not end[0]
-                    and (end[1] == whole_port or end[1].startswith(whole_port + "."))
-                    and self._has_end(node, False, end[1][start:])
-                ]
-            )
-            if not ends:
-                del self._missing_port_ends[node_name]
+            missing.inputs.discard(whole_port)
+            for value_index in range(value_count):
+                missing.inputs.discard(f"{whole_port}.{value_index}")
         self._reconnect_invalid_edges(
             self._find_edges_into_node_input(node_name, port.name, value_count)
         )
@@ -1178,57 +1170,51 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         """A node's output port came (back): the invalid edges from it deliver
         again where they can. Called once the port is the node's."""
         source_key = f"{node_name}.{port.name}"
-        ends = self._missing_port_ends.get(node_name)
-        if ends:
-            ends.discard((True, source_key))
-            if not ends:
-                del self._missing_port_ends[node_name]
+        missing = self._missing_port_keys.get(node_name)
+        if missing is not None:
+            missing.outputs.discard(source_key)
         edge_keys = self._source_port_to_edges.get(source_key)
         if edge_keys:
             # (A copy: an edge made valid passes values on, and what that sets
             # off may add or drop edges of this port)
             self._reconnect_invalid_edges(list(edge_keys))
 
-    def keep_input_dispatch_flags(self, node_name: str, port_name: str, flags: list[bool]):
+    def keep_missing_input_flags(self, node_name: str, port_name: str, flags: list[bool]):
         """Keep the dispatch flags a definition stores for an input port the
         node does not have (a loader): the port takes them when it comes (as
         restore_wiring_of_node_input). Flags that are all off are not kept,
         as they are not stored."""
         if any(flags):
-            self._kept_input_flags.setdefault(node_name, {})[port_name] = list(flags)
+            self._missing_input_flags.setdefault(node_name, {})[port_name] = list(flags)
 
-    def read_kept_input_dispatch_flags(self, node_name: str) -> dict[str, list[bool]] | None:
+    def read_missing_input_flags(self, node_name: str) -> dict[str, list[bool]] | None:
         """The dispatch flags kept for input ports the node does not have (by
         port; None: none). For who writes the node's definition."""
-        return self._kept_input_flags.get(node_name)
+        return self._missing_input_flags.get(node_name)
 
     def disconnect_all_from_missing_node_ports(self, node_name: str):
         """Drop the edges at ports the node does not have, and the dispatch
         flags kept for them: for a change of the node's own setting (it follows
-        something else now), whose wiring is not kept. The edges into values
-        beyond a port it has stay (a rescue, as at a load)."""
-        self._kept_input_flags.pop(node_name, None)
-        ends = self._missing_port_ends.pop(node_name, None)
-        if ends is None:
+        something else now), whose wiring is not kept. The keys at the ports it
+        has stay: the edges into values beyond them are a rescue, as at a load."""
+        self._missing_input_flags.pop(node_name, None)
+        missing = self._missing_port_keys.get(node_name)
+        if missing is None:
             return
         node = self._nodes[node_name]
         start = len(node_name) + 1
-        at_missing_ports: list[tuple[bool, str]] = []
-        beyond_values: set[tuple[bool, str]] = set()
-        for end in ends:
-            is_source, end_key = end
-            place = end_key[start:]
-            if (place in node.outputs) if is_source else (place.partition(".")[0] in node.inputs):
-                if not self._has_end(node, is_source, place):
-                    beyond_values.add(end)
-                # (else the place is there again: nothing is missing)
-            else:
-                at_missing_ports.append(end)
-        if beyond_values:
-            self._missing_port_ends[node_name] = beyond_values
-        edge_keys = list(dict.fromkeys(self._find_edges_at_ends(at_missing_ports)))
+        edge_keys: list[tuple[str, str]] = []
+        for key in missing.outputs:
+            if key[start:] not in node.outputs:
+                edge_keys += self._source_port_to_edges.get(key, ())
+        missing.outputs.clear()  # (an output has no values: none is missing at one it has)
+        at_missing_ports = [key for key in missing.inputs if key[start:].partition(".")[0] not in node.inputs]
+        if at_missing_ports:
+            missing.inputs.difference_update(at_missing_ports)
+            for key in at_missing_ports:
+                edge_keys += self._target_port_to_edges.get(key, ())
         if edge_keys:
-            self._disconnect(edge_keys)
+            self._disconnect(list(dict.fromkeys(edge_keys)))
 
     def reconnect_edges_for_replaced_input(
         self,
@@ -1251,7 +1237,7 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             (delivering if self._edges[edge_key].valid else waiting).append(edge_key)
         whole_port = f"{node_name}.{old_port.name}"
         index_start = len(whole_port) + 1
-        ends = self._missing_port_ends.get(node_name)
+        missing = self._missing_port_keys.get(node_name)
         for edge_key in delivering + waiting:
             edge = self._edges[edge_key]
             target_key = edge_key[1]
@@ -1259,11 +1245,11 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             # A value the new port does not have, or has (again): whatever the edge's source
             if value_index is not None:
                 if value_index >= new_count:
-                    if ends is None:
-                        ends = self._missing_port_ends.setdefault(node_name, set())
-                    ends.add((False, target_key))
-                elif ends is not None:
-                    ends.discard((False, target_key))
+                    if missing is None:
+                        missing = self._missing_port_keys[node_name] = _MissingPortKeys()
+                    missing.inputs.add(target_key)
+                elif missing is not None:
+                    missing.inputs.discard(target_key)
             try:
                 source_port = self._edge_source_port(edge_key)
             except (KeyError, ValueError):
@@ -1277,8 +1263,6 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             if edge_cb is not None:
                 source_port.subscribe(id(new_port), edge_cb)
                 edge.valid = True
-        if ends is not None and not ends:
-            del self._missing_port_ends[node_name]
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -1320,8 +1304,8 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
 
     def add_invalid_edge(self, source_key: str, target_key: str):
         """Keep an edge that cannot be made (a loader): a record without a
-        callback, an invalid edge. An end at a port or value its node does not
-        have is kept with the node (see "edges at a port a node does not
+        callback, an invalid edge. Its keys are kept with their nodes, whatever
+        the nodes have (see "what a graph keeps for ports a node does not
         have"). Keys of any form are taken: nothing raises."""
         edge_key = (source_key, target_key)
         if edge_key in self._edges:
@@ -1331,11 +1315,14 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         self._source_port_to_edges.setdefault(source_key, []).append(edge_key)
         self._target_port_to_edges.setdefault(target_key, []).append(edge_key)
 
-        for is_source, end in ((True, source_key), (False, target_key)):
-            node_name, dot, place = end.partition(".")
-            # (An end of the graph's own ports, or one that names no node, is kept with no node)
-            if dot and node_name and not self._has_end(self._nodes.get(node_name), is_source, place):
-                self._missing_port_ends.setdefault(node_name, set()).add((is_source, end))
+        for key, into_input in ((source_key, False), (target_key, True)):
+            node_name, dot, _ = key.partition(".")
+            # (A key of the graph's own ports, or one that names no node, is kept with no node)
+            if dot and node_name:
+                missing = self._missing_port_keys.get(node_name)
+                if missing is None:
+                    missing = self._missing_port_keys[node_name] = _MissingPortKeys()
+                (missing.inputs if into_input else missing.outputs).add(key)
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -1355,9 +1342,10 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
 
 # A node whose ports follow something outside its graph gives and takes them
 # with the four functions below: a port that goes leaves its wiring as invalid
-# edges, and takes it back when it comes (see "edges at a port a node does not
-# have"). A node that takes a port away by its own setting drops the port's
-# edges instead (BaseNodeGraph.disconnect_all_from_node_input / _output).
+# edges, and takes it back when it comes (see "what a graph keeps for ports a
+# node does not have"). A node that takes a port away by its own setting drops
+# the port's edges instead (BaseNodeGraph.disconnect_all_from_node_input /
+# _output).
 
 
 def add_node_input_port(node: BaseNode, new_input: StaticTypeInputPort):
