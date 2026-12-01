@@ -666,20 +666,6 @@ def test_a_graph_tells_the_ports_it_gets_and_loses():
     assert told == [("added", "a"), ("added", "b"), ("removed", "a"), ("removed", "b")]
 
 
-def test_no_value_moves_in_a_finalized_graph():
-    f32 = PortValueType(DataType.Float32)
-    graph, src, snk = _make_graph_with_edge(f32, [f32])
-    graph.add_output_port(StaticTypeOutputPort("o", [f32]))
-    graph.connect_node_to_output("src", "out", "o")
-    edges = list(graph.get_edges())
-
-    graph.finalize()
-    src.send(np.array([1.0], dtype=np.float32))  # a thread that has not ended yet
-
-    assert snk.received == [] and graph.outputs["o"].current_values is None
-    assert list(graph.get_edges()) == edges  # the wiring is still what it was
-
-
 def test_wait_finalized_waits_for_every_node():
     class SlowNode(BaseNode):
         def __init__(self, name: str, ended: list[str]):
@@ -718,21 +704,18 @@ def test_a_node_that_fails_to_end_does_not_keep_the_others_from_ending():
                 raise RuntimeError(f"{self.name} does not end")
             self._ended.append(f"ended {self.name}")
 
-    f32 = PortValueType(DataType.Float32)
     ended: list[str] = []
-    graph, src, snk = _make_graph_with_edge(f32, [f32])
+    graph = BaseNodeGraph("g", {})
     graph.add_node(EndNode("a", ended, fails=True))
     graph.add_node(EndNode("b", ended, fails=True))
     graph.add_node(EndNode("c", ended))
 
     with pytest.raises(RuntimeError, match="a does not finalize"):
         graph.finalize()
-    src.send(np.array([1.0], dtype=np.float32))
     with pytest.raises(RuntimeError, match="a does not end"):
         asyncio.run(graph.wait_finalized())
 
     assert ended == ["finalized c", "ended c"]
-    assert snk.received == []  # the edges deliver nothing, as after any end
 
 
 def test_each_kind_of_edge_is_made_and_removed_with_its_own_function():

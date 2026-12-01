@@ -237,10 +237,6 @@ Who removes a graph awaits `graph.wait_finalized()` before it starts
 anything else: what a node held (a device, a file, a child process) is free
 when the next one takes it, and the event loop was never blocked.
 
-After `BaseNodeGraph.finalize()` no value moves between the graph's nodes:
-the edges stop delivering (their records stay), so what a node's thread
-dispatches before it has ended reaches nobody.
-
 ## References Between Graphs
 
 A node may refer to another graph of the same flow by name (a

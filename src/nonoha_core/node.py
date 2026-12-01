@@ -425,12 +425,7 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         return flow is not None and flow.get_graph(self.name) is self
 
     def finalize(self):
-        """Finalize every node, then stop every edge from delivering.
-
-        After this no value moves between the graph's nodes: what a node's
-        thread dispatches late (it was told to stop and has not ended yet)
-        reaches no other node and no output of the graph. Await
-        ``wait_finalized`` for those ends.
+        """Finalize every node (await ``wait_finalized`` for their ends).
 
         A node whose finalize() raises does not keep the others from being
         finalized: the first error is raised when the graph is through.
@@ -441,7 +436,6 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
                 node._do_finalize()
             except Exception as e:
                 failed = failed or e
-        self._invalidate_edges(self._edges)
         if failed is not None:
             raise failed
 
