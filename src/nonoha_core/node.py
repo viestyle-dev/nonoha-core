@@ -1,11 +1,11 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-import itertools
 from pathlib import Path
 from typing import (
     Callable,
     ClassVar,
     Generic,
+    Iterable,
     KeysView,
     Required,
     TypeAlias,
@@ -20,6 +20,7 @@ from .port import (
     PortValue,
     StaticTypeInputPort,
     StaticTypeOutputPort,
+    StaticTypePort,
     make_edge_dispatch,
     make_index_dispatch,
     port_is_connectable,
@@ -134,6 +135,24 @@ class BaseNode:
     def finalize(self):
         """Called when the node is removed from a graph.
         Override to release runtime resources. No need to call super().
+
+        Runs on the event loop and must not wait there for a thread, a child
+        process, a device or the network to end: it tells them to stop, and
+        ``wait_finalized`` waits. Also called for a node that was never
+        activated (a graph that was built and not started).
+        """
+        pass
+
+    async def wait_finalized(self):
+        """Return when what finalize() told to stop has ended.
+
+        Override in a node whose release takes time, and await the end here
+        without blocking the event loop (a thread:
+        ``await asyncio.to_thread(thread.join)``). Whoever removes the node
+        awaits this after finalize() and before it starts anything else, so
+        what the node held is free for the next one that takes it. The end
+        must come by itself (a child that does not leave is killed by the
+        node, not waited for forever).
         """
         pass
 
@@ -284,6 +303,11 @@ class NodeGraphPersist(ABC):
         pass
 
 
+
+# The value numbers of an edge's key, as they are written: looked up, not parsed
+_VALUE_INDEXES: dict[str, int] = {str(index): index for index in range(256)}
+
+
 def extract_last_number(s: str) -> int | None:
     splits = s.split("_")
     if len(splits) == 1:
@@ -296,6 +320,9 @@ def extract_last_number(s: str) -> int | None:
 
 PropertiesChangedCallback: TypeAlias = Callable[[dict[str, PropertyDataType]], None]
 GraphLoadedCallback: TypeAlias = Callable[["BaseNodeGraph"], None]
+GraphAddedCallback: TypeAlias = Callable[["BaseNodeGraph"], None]
+# (the port of the graph that was added or removed)
+GraphPortCallback: TypeAlias = Callable[[StaticTypePort], None]
 FlushOutputsCallback: TypeAlias = Callable[[], None]
 
 
@@ -322,12 +349,22 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         self._source_port_to_edges: dict[str, list[tuple[str, str]]] = {}
         self._target_port_to_edges: dict[str, list[tuple[str, str]]] = {}
 
+        # Of ports (or values) a node does not have, kept only where such a
+        # port comes about (see "edges at a port a node does not have"):
+        # node -> {(a source end, the end)}: every end of an edge record there
+        self._missing_port_ends: dict[str, set[tuple[bool, str]]] = {}
+        # node -> {input port -> its dispatch flags}
+        self._kept_input_flags: dict[str, dict[str, list[bool]]] = {}
+
         self._persist: TPersist | None = None
         self.parent_flow: "BaseNodeFlow | None" = None
         self.properties = properties
 
         self._properties_changed_callbacks: dict[int, PropertiesChangedCallback] = {}
         self._graph_loaded_callbacks: dict[int, GraphLoadedCallback] = {}
+        self._graph_added_callbacks: dict[int, GraphAddedCallback] = {}
+        self._port_added_callbacks: dict[int, GraphPortCallback] = {}
+        self._port_removed_callbacks: dict[int, GraphPortCallback] = {}
         self._flush_outputs_callbacks: dict[int, FlushOutputsCallback] = {}
 
         self._max_node_id = 0
@@ -336,9 +373,51 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
     def nodes(self) -> dict[str, BaseNode]:
         return self._nodes
 
+    @property
+    def is_in_flow(self) -> bool:
+        """Whether this graph is one of its flow's graphs.
+
+        False while it is built: ``parent_flow`` is set then already (its
+        nodes look other graphs up through it), but the flow does not hold
+        it yet, and it may be a new definition of a graph the flow holds
+        under the same name.
+        """
+        flow = self.parent_flow
+        return flow is not None and flow.get_graph(self.name) is self
+
     def finalize(self):
+        """Finalize every node, then stop every edge from delivering.
+
+        After this no value moves between the graph's nodes: what a node's
+        thread dispatches late (it was told to stop and has not ended yet)
+        reaches no other node and no output of the graph. Await
+        ``wait_finalized`` for those ends.
+
+        A node whose finalize() raises does not keep the others from being
+        finalized: the first error is raised when the graph is through.
+        """
+        failed: Exception | None = None
         for node in self._nodes.values():
-            node._do_finalize()
+            try:
+                node._do_finalize()
+            except Exception as e:
+                failed = failed or e
+        self._invalidate_edges(self._edges)
+        if failed is not None:
+            raise failed
+
+    async def wait_finalized(self):
+        """Return when every node has ended what its finalize() told to stop
+        (every node is waited for; the first error a wait raised is raised
+        then)."""
+        failed: Exception | None = None
+        for node in self._nodes.values():
+            try:
+                await node.wait_finalized()
+            except Exception as e:
+                failed = failed or e
+        if failed is not None:
+            raise failed
 
     def _on_output(self, port: StaticTypeOutputPort, values: list[PortValue]):
         # NOTE: Implement the logic in inherited classes
@@ -354,15 +433,16 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         by the code that originated it:
 
         - Configuration calls MAY make nodes emit: set_properties (node
-          and graph), activate(), notify_graph_loaded(). The caller (API
-          handler, loader) flushes once after its batch; nodes do not
+          and graph), a flow's add_graph() (a GraphProxyNode passes the
+          latest values on), activate(), notify_graph_loaded(). The caller
+          (API handler, loader) flushes once after its batch; nodes do not
           flush on these paths.
         - Injecting external values (e.g. a WebSocket input handler):
           flush after dispatching.
         - Async callbacks inside nodes (timers, call_soon, devices): the
           node flushes right after dispatching — no caller exists.
         - Dispatching into another graph: flush that graph
-          (GraphProxyNode._on_input).
+          (GraphProxyNode).
 
         Nodes reacting to an in-flight dispatch never call this.
         """
@@ -402,10 +482,58 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         del self._properties_changed_callbacks[key]
 
     def subscribe_graph_loaded(self, key: int, callback: GraphLoadedCallback):
+        """Register a callback fired by notify_graph_loaded (the graph's
+        nodes are activated).
+
+        Contract (as subscribe_properties_changed): nothing the callback sets
+        off adds or removes graph-loaded subscriptions of this graph (a node
+        that subscribes is not added or removed while they are told).
+        """
         self._graph_loaded_callbacks[key] = callback
 
     def unsubscribe_graph_loaded(self, key: int):
         del self._graph_loaded_callbacks[key]
+
+    def subscribe_graph_added(self, key: int, callback: GraphAddedCallback):
+        """Register a callback fired when this graph becomes one of its flow's
+        graphs (BaseNodeFlow.add_graph), before its nodes are activated.
+
+        From then on the graph may exchange values with the other graphs of
+        the flow; while it is built it must not (a definition is also built
+        only to see whether it builds, beside the graph that runs).
+
+        Contract (as subscribe_properties_changed): nothing the callback sets
+        off adds or removes graph-added subscriptions of this graph. An error
+        the callback raises stops the graph from being added.
+        """
+        self._graph_added_callbacks[key] = callback
+
+    def unsubscribe_graph_added(self, key: int):
+        del self._graph_added_callbacks[key]
+
+    def notify_graph_added(self):
+        for callback in self._graph_added_callbacks.values():
+            callback(self)
+
+    def subscribe_port_added(self, key: int, callback: GraphPortCallback):
+        """Register a callback fired after a port of the graph itself (not of
+        a node) was added, with that port: for who mirrors the graph's ports.
+
+        Contract (as subscribe_properties_changed): the callback must not
+        add or remove port-added subscriptions of this graph.
+        """
+        self._port_added_callbacks[key] = callback
+
+    def unsubscribe_port_added(self, key: int):
+        del self._port_added_callbacks[key]
+
+    def subscribe_port_removed(self, key: int, callback: GraphPortCallback):
+        """Register a callback fired after a port of the graph itself was
+        removed, with that port (same contract as subscribe_port_added)."""
+        self._port_removed_callbacks[key] = callback
+
+    def unsubscribe_port_removed(self, key: int):
+        del self._port_removed_callbacks[key]
 
     def subscribe_flush_outputs(self, key: int, callback: FlushOutputsCallback):
         self._flush_outputs_callbacks[key] = callback
@@ -451,16 +579,20 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
 
         if self._persist is not None:
             self._persist.add_input_port(port)
+        for callback in self._port_added_callbacks.values():
+            callback(port)
 
     def remove_input_port(self, port_name: str):
         if port_name not in self.inputs:
             return
 
         self.disconnect_all_from_input(port_name)
-        self.inputs.pop(port_name)
+        port = self.inputs.pop(port_name)
 
         if self._persist is not None:
             self._persist.remove_input_port(port_name)
+        for callback in self._port_removed_callbacks.values():
+            callback(port)
 
     def add_output_port(self, port: StaticTypeOutputPort):
         port_name = port.name
@@ -475,16 +607,20 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
 
         if self._persist is not None:
             self._persist.add_output_port(port)
+        for callback in self._port_added_callbacks.values():
+            callback(port)
 
     def remove_output_port(self, port_name: str):
         if port_name not in self.outputs:
             return
 
         self.disconnect_all_from_output(port_name)
-        self.outputs.pop(port_name)
+        port = self.outputs.pop(port_name)
 
         if self._persist is not None:
             self._persist.remove_output_port(port_name)
+        for callback in self._port_removed_callbacks.values():
+            callback(port)
 
     def add_node(self, node: BaseNode):
         node_name = node.name
@@ -505,10 +641,25 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         if node is None:
             return
 
-        for input_port in node.inputs.values():
-            self.disconnect_all_from_node_input(name, input_port.name)
-        for output_port in node.outputs.values():
-            self.disconnect_all_from_node_output(name, output_port.name)
+        # Its edges go, the invalid ones too: through the ports it has, then
+        # the ends kept of ports or values it does not have
+        prefix = name + "."
+        start = len(prefix)
+        edge_keys: list[tuple[str, str]] = []
+        for port_name in node.outputs:
+            edge_keys += self._source_port_to_edges.get(prefix + port_name, ())
+        for port_name, port in node.inputs.items():
+            for edge_key in self._find_edges_into_node_input(name, port_name, len(port.value_type_list)):
+                source_key = edge_key[0]
+                if source_key.startswith(prefix) and source_key[start:] in node.outputs:
+                    continue  # from an output of this node: found with the outputs
+                edge_keys.append(edge_key)
+        self._kept_input_flags.pop(name, None)
+        ends = self._missing_port_ends.pop(name, None)
+        if ends is not None:
+            edge_keys = list(dict.fromkeys(edge_keys + self._find_edges_at_ends(ends)))
+        if edge_keys:
+            self._disconnect(edge_keys)
 
         node._do_finalize()
         self._nodes.pop(name)
@@ -531,71 +682,146 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         if len(parts) == 1:
             return parts[0], None
         elif len(parts) == 2:
-            try:
-                return parts[0], int(parts[1])
-            except ValueError:
-                raise ValueError(f"Invalid port index: {parts[1]}")
+            # As a number is written: 0, 1, 12 (not 01, -1, +1 or " 1"): the
+            # edge's key is the index's key, and a key is looked up as written
+            value_index = _VALUE_INDEXES.get(parts[1])
+            if value_index is None:
+                index = parts[1]
+                if not (index.isascii() and index.isdigit()) or index[0] == "0":
+                    raise ValueError(f"Invalid port index: {index}")
+                value_index = int(index)  # (beyond the table)
+            return parts[0], value_index
         else:
             raise ValueError(f"Invalid port value_name format: {value_name}")
+
+    # -- edges ---------------------------------------------------------------------------
+    #
+    # An edge is a record ((source key, target key) -> Edge) and, while it is
+    # valid, a callback on its source port (keyed by the target port's id) that
+    # delivers into the target port. An invalid edge is a record only: wiring
+    # that is kept while it cannot deliver (a port is not there, or the types
+    # do not fit).
+
+    def _edge_source_port(self, edge_key: tuple[str, str]) -> StaticTypePort:
+        """The port an edge takes its values from. KeyError when it is not there."""
+        node_name, port_name = edge_key[0].split(".", 1)
+        if node_name == "":
+            return self.inputs[port_name]
+        return self._nodes[node_name].outputs[port_name]
+
+    def _edge_target_port(
+        self, edge_key: tuple[str, str]
+    ) -> tuple[StaticTypePort, int | None]:
+        """The port an edge delivers into, and which of its values it feeds
+        (None: the whole port; an output of the graph is fed as a whole only).
+        KeyError when the port is not there."""
+        node_name, value_name = edge_key[1].split(".", 1)
+        if node_name == "":
+            return self.outputs[value_name], None
+        port_name, value_index = self._parse_port_value_name(value_name)
+        return self._nodes[node_name].inputs[port_name], value_index
+
+    @staticmethod
+    def _make_edge_callback(
+        source_port: StaticTypePort, target_port: StaticTypePort, value_index: int | None
+    ) -> PortCallback | None:
+        """What an edge does with the values of its source port: the complete
+        "values arrived" behavior (cast the values where the types differ,
+        then deliver into the target port). It is subscribed to the source
+        port, and also called to pass the source's latest values on when the
+        edge is made. None when the ports cannot be connected.
+        """
+        if value_index is None:
+            if not port_is_connectable(source_port, target_port):
+                return None
+            return make_edge_dispatch(source_port, target_port) or target_port.dispatch
+        if value_index >= len(
+            target_port.value_type_list
+        ) or not port_is_connectable_with_index(source_port, target_port, value_index):
+            return None
+        return make_index_dispatch(source_port, target_port, value_index) or (
+            lambda values, index=value_index: target_port.receive_value_with_index(
+                index, values
+            )
+        )
+
+    def _disconnect(self, edge_keys: Iterable[tuple[str, str]]):
+        """Drop edges given by their records (their ends may be any kind of
+        port): the callback (a valid edge has one) and the record."""
+        for edge_key in edge_keys:
+            if self._edges.pop(edge_key).valid:
+                target_port, _ = self._edge_target_port(edge_key)
+                self._edge_source_port(edge_key).unsubscribe(id(target_port))
+            self._source_port_to_edges[edge_key[0]].remove(edge_key)
+            self._target_port_to_edges[edge_key[1]].remove(edge_key)
+
+        if self._persist is not None:
+            self._persist.update_edges(self._edges)
+
+    def _find_edges_into_node_input(
+        self, node_name: str, node_port_name: str, value_count: int
+    ) -> list[tuple[str, str]]:
+        """The edges into a node's input port: into the whole port, then into
+        each of its first ``value_count`` values (an edge into a value beyond
+        them cannot deliver). A new list."""
+        whole_port = f"{node_name}.{node_port_name}"
+        index = self._target_port_to_edges
+        edge_keys = list(index.get(whole_port, ()))
+        for value_index in range(value_count):
+            edge_keys += index.get(f"{whole_port}.{value_index}", ())
+        return edge_keys
+
+    def _find_edges_from_node_output(
+        self, node_name: str, node_port_name: str
+    ) -> list[tuple[str, str]]:
+        """The edges from a node's output port: the index's own list (copy it
+        before anything that may add or drop edges while it is gone through)."""
+        return self._source_port_to_edges.get(f"{node_name}.{node_port_name}", [])
+
+    # The three kinds of edge have a function each (connect and disconnect):
+    # each takes the names of its own kind of ends and looks its ports up
+    # directly. An edge from an input of the graph to an output of the graph
+    # is not one of them.
 
     def connect_input_to_node(
         self, input_port_name: str, node_name: str, node_port_value_name: str
     ):
-        node_port_name, node_port_value_index = self._parse_port_value_name(
-            node_port_value_name
-        )
-
+        node_port_name, value_index = self._parse_port_value_name(node_port_value_name)
         input_port = self.inputs[input_port_name]
-        node = self._nodes[node_name]
-        node_port = node.inputs[node_port_name]
+        node_port = self._nodes[node_name].inputs[node_port_name]
 
-        edge_key = (
-            f".{input_port_name}",
-            f"{node_name}.{node_port_value_name}",
-        )
+        source_key = f".{input_port_name}"
+        target_key = f"{node_name}.{node_port_value_name}"
+        edge_key = (source_key, target_key)
         if edge_key in self._edges:
             raise ValueError("Edge already exists")
-
         if input_port.has_callback(id(node_port)):
-            raise ValueError("input port is already connected to node port")
+            raise ValueError(f"Port is already connected: {source_key} -> {target_key}")
 
         # edge_cb is the complete "values arrived" behavior for this edge
         # (cast slots when needed, then deliver into the node port). It is
         # both subscribed and used for the connect-time replay below.
-        if node_port_value_index is None:
+        if value_index is None:
             if not port_is_connectable(input_port, node_port):
-                raise ValueError(
-                    f"Port is not connectable. {input_port.name}, {node_port.name}"
-                )
+                raise ValueError(f"Port is not connectable: {source_key} -> {target_key}")
             edge_cb = make_edge_dispatch(input_port, node_port) or node_port.dispatch
         else:
-            if not port_is_connectable_with_index(
-                input_port, node_port, node_port_value_index
+            if value_index >= len(node_port.value_type_list) or not port_is_connectable_with_index(
+                input_port, node_port, value_index
             ):
-                raise ValueError(
-                    f"Port is not connectable with index. {input_port.name}, {node_port.name}"
-                )
-            edge_cb = make_index_dispatch(
-                input_port, node_port, node_port_value_index
-            ) or (
-                lambda values, index=node_port_value_index: node_port.receive_value_with_index(
-                    index, values
-                )
+                raise ValueError(f"Port is not connectable: {source_key} -> {target_key}")
+            edge_cb = make_index_dispatch(input_port, node_port, value_index) or (
+                lambda values, index=value_index: node_port.receive_value_with_index(index, values)
             )
         input_port.subscribe(id(node_port), edge_cb)
 
         self._edges[edge_key] = Edge()
-        self._source_port_to_edges.setdefault(f".{input_port_name}", []).append(
-            edge_key
-        )
-        self._target_port_to_edges.setdefault(
-            f"{node_name}.{node_port_value_name}", []
-        ).append(edge_key)
+        self._source_port_to_edges.setdefault(source_key, []).append(edge_key)
+        self._target_port_to_edges.setdefault(target_key, []).append(edge_key)
 
+        # An edge that is made passes the latest values of its source on
         if input_port.current_values is not None:
             edge_cb(input_port.current_values)
-
-            # print("!! i -> n")
             self.flush_outputs()
 
         if self._persist is not None:
@@ -604,66 +830,43 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
     def disconnect_input_to_node(
         self, input_port_name: str, node_name: str, node_port_value_name: str
     ):
-        node_port_name, _ = self._parse_port_value_name(node_port_value_name)
-
-        input_port = self.inputs[input_port_name]
-        node = self._nodes[node_name]
-        node_port = node.inputs[node_port_name]
-
-        input_port.unsubscribe(id(node_port))
-
-        edge_key = (
-            f".{input_port_name}",
-            f"{node_name}.{node_port_value_name}",
-        )
-
-        del self._edges[edge_key]
-        self._source_port_to_edges[f".{input_port_name}"].remove(edge_key)
-        self._target_port_to_edges[f"{node_name}.{node_port_value_name}"].remove(
-            edge_key
-        )
+        edge_key = (f".{input_port_name}", f"{node_name}.{node_port_value_name}")
+        # An invalid edge has no callback (and its ports may not be there)
+        if self._edges.pop(edge_key).valid:
+            node_port_name, _ = self._parse_port_value_name(node_port_value_name)
+            self.inputs[input_port_name].unsubscribe(
+                id(self._nodes[node_name].inputs[node_port_name])
+            )
+        self._source_port_to_edges[edge_key[0]].remove(edge_key)
+        self._target_port_to_edges[edge_key[1]].remove(edge_key)
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
 
     def disconnect_all_from_input(self, input_port_name: str):
         input_port = self.inputs[input_port_name]
-
-        for edge_key in self._source_port_to_edges.get(f".{input_port_name}", []):
-            target_node_name, target_port_name = edge_key[1].split(".", 1)
-            if target_node_name == "":
-                target_port = self.outputs[target_port_name]
+        # The index's list leaves with its edges: nothing to copy
+        edge_keys = self._source_port_to_edges.pop(f".{input_port_name}", None)
+        if not edge_keys:
+            return
+        for edge_key in edge_keys:
+            if self._edges.pop(edge_key).valid:
+                target_port, _ = self._edge_target_port(edge_key)
                 input_port.unsubscribe(id(target_port))
-            else:
-                target_node = self._nodes[target_node_name]
-                target_port = target_node.inputs[target_port_name]
-                input_port.unsubscribe(id(target_port))
-
-            del self._edges[edge_key]
             self._target_port_to_edges[edge_key[1]].remove(edge_key)
-
-        self._source_port_to_edges[f".{input_port_name}"] = []
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
 
     def disconnect_all_from_output(self, output_port_name: str):
         output_port = self.outputs[output_port_name]
-
-        for edge_key in self._target_port_to_edges.get(f".{output_port_name}", []):
-            source_node_name, source_port_name = edge_key[0].split(".")
-            if source_node_name == "":
-                source_port = self.inputs[source_port_name]
-                source_port.unsubscribe(id(output_port))
-            else:
-                source_node = self._nodes[source_node_name]
-                source_port = source_node.outputs[source_port_name]
-                source_port.unsubscribe(id(output_port))
-
-            del self._edges[edge_key]
+        edge_keys = self._target_port_to_edges.pop(f".{output_port_name}", None)
+        if not edge_keys:
+            return
+        for edge_key in edge_keys:
+            if self._edges.pop(edge_key).valid:
+                self._edge_source_port(edge_key).unsubscribe(id(output_port))
             self._source_port_to_edges[edge_key[0]].remove(edge_key)
-
-        self._target_port_to_edges[f".{output_port_name}"] = []
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -671,36 +874,25 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
     def connect_node_to_output(
         self, node_name: str, node_port_name: str, output_port_name: str
     ):
-        node = self._nodes[node_name]
-        node_port = node.outputs[node_port_name]
-        output_port = self.outputs[output_port_name]
+        node_port = self._nodes[node_name].outputs[node_port_name]
+        output_port = self.outputs[output_port_name]  # (fed as a whole: no value index)
 
-        if not port_is_connectable(node_port, output_port):
-            raise ValueError(
-                f"Port is not connectable: {node_name=}, {node_port_name=}, {output_port_name=}"
-            )
-
-        edge_key = (
-            f"{node_name}.{node_port_name}",
-            f".{output_port_name}",
-        )
+        source_key = f"{node_name}.{node_port_name}"
+        target_key = f".{output_port_name}"
+        edge_key = (source_key, target_key)
         if edge_key in self._edges:
-            raise ValueError("Edge already exists")
-
+            raise ValueError("Edge already exists")  # (the only record that joins the two ports)
+        if not port_is_connectable(node_port, output_port):
+            raise ValueError(f"Port is not connectable: {source_key} -> {target_key}")
         edge_cb = make_edge_dispatch(node_port, output_port) or output_port.dispatch
         node_port.subscribe(id(output_port), edge_cb)
+
         self._edges[edge_key] = Edge()
-        self._source_port_to_edges.setdefault(
-            f"{node_name}.{node_port_name}", []
-        ).append(edge_key)
-        self._target_port_to_edges.setdefault(f".{output_port_name}", []).append(
-            edge_key
-        )
+        self._source_port_to_edges.setdefault(source_key, []).append(edge_key)
+        self._target_port_to_edges.setdefault(target_key, []).append(edge_key)
 
         if node_port.current_values is not None:
             edge_cb(node_port.current_values)
-
-            # print("!! n -> o")
             self.flush_outputs()
 
         if self._persist is not None:
@@ -709,24 +901,13 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
     def disconnect_node_to_output(
         self, node_name: str, node_port_name: str, output_port_name: str
     ):
-        node = self._nodes[node_name]
-        node_port = node.outputs[node_port_name]
-        output_port = self.outputs[output_port_name]
-
-        node_port.unsubscribe(id(output_port))
-
-        edge_key = (
-            f"{node_name}.{node_port_name}",
-            f".{output_port_name}",
-        )
-
-        del self._edges[edge_key]
-        self._source_port_to_edges[f"{node_name}.{node_port_name}"].remove(
-            (f"{node_name}.{node_port_name}", f".{output_port_name}")
-        )
-        self._target_port_to_edges[f".{output_port_name}"].remove(
-            (f"{node_name}.{node_port_name}", f".{output_port_name}")
-        )
+        edge_key = (f"{node_name}.{node_port_name}", f".{output_port_name}")
+        if self._edges.pop(edge_key).valid:
+            self._nodes[node_name].outputs[node_port_name].unsubscribe(
+                id(self.outputs[output_port_name])
+            )
+        self._source_port_to_edges[edge_key[0]].remove(edge_key)
+        self._target_port_to_edges[edge_key[1]].remove(edge_key)
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -738,60 +919,39 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         input_node_name: str,
         input_port_value_name: str,
     ):
-        out_node = self._nodes[output_node_name]
-        out_port = out_node.outputs[output_port_name]
+        in_port_name, value_index = self._parse_port_value_name(input_port_value_name)
+        out_port = self._nodes[output_node_name].outputs[output_port_name]
+        in_port = self._nodes[input_node_name].inputs[in_port_name]
 
-        in_port_name, in_port_value_index = self._parse_port_value_name(
-            input_port_value_name
-        )
-
-        in_node = self._nodes[input_node_name]
-        in_port = in_node.inputs[in_port_name]
-
-        edge_key = (
-            f"{output_node_name}.{output_port_name}",
-            f"{input_node_name}.{input_port_value_name}",
-        )
+        source_key = f"{output_node_name}.{output_port_name}"
+        target_key = f"{input_node_name}.{input_port_value_name}"
+        edge_key = (source_key, target_key)
         if edge_key in self._edges:
             raise ValueError("Edge already exists")
-
         if out_port.has_callback(id(in_port)):
-            raise ValueError("output port is already connected to node input")
+            raise ValueError(f"Port is already connected: {source_key} -> {target_key}")
 
-        # edge_cb is the complete "values arrived" behavior for this edge
-        # (cast slots when needed, then deliver into the input port). It is
-        # both subscribed and used for the connect-time replay below.
-        if in_port_value_index is None:
+        # (edge_cb as in connect_input_to_node)
+        if value_index is None:
             if not port_is_connectable(out_port, in_port):
-                raise ValueError(
-                    f"Port is not connectable: {output_node_name=}, {output_port_name=}, {input_node_name=}, {input_port_value_name=}"
-                )
+                raise ValueError(f"Port is not connectable: {source_key} -> {target_key}")
             edge_cb = make_edge_dispatch(out_port, in_port) or in_port.dispatch
         else:
-            if not port_is_connectable_with_index(
-                out_port, in_port, in_port_value_index
+            if value_index >= len(in_port.value_type_list) or not port_is_connectable_with_index(
+                out_port, in_port, value_index
             ):
-                raise ValueError(
-                    f"Port is not connectable: {output_node_name=}, {output_port_name=}, {input_node_name=}, {input_port_value_name=}"
-                )
-            edge_cb = make_index_dispatch(out_port, in_port, in_port_value_index) or (
-                lambda values, index=in_port_value_index: in_port.receive_value_with_index(
-                    index, values
-                )
+                raise ValueError(f"Port is not connectable: {source_key} -> {target_key}")
+            edge_cb = make_index_dispatch(out_port, in_port, value_index) or (
+                lambda values, index=value_index: in_port.receive_value_with_index(index, values)
             )
         out_port.subscribe(id(in_port), edge_cb)
 
         self._edges[edge_key] = Edge()
-        self._source_port_to_edges.setdefault(
-            f"{output_node_name}.{output_port_name}", []
-        ).append(edge_key)
-        self._target_port_to_edges.setdefault(
-            f"{input_node_name}.{input_port_value_name}", []
-        ).append(edge_key)
+        self._source_port_to_edges.setdefault(source_key, []).append(edge_key)
+        self._target_port_to_edges.setdefault(target_key, []).append(edge_key)
 
         if out_port.current_values is not None:
             edge_cb(out_port.current_values)
-            # print("!! n -> n")
             self.flush_outputs()
 
         if self._persist is not None:
@@ -804,103 +964,271 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         input_node_name: str,
         input_port_value_name: str,
     ):
-        out_node = self._nodes[output_node_name]
-        out_port = out_node.outputs[output_port_name]
-
-        in_port_name, in_port_value_index = self._parse_port_value_name(
-            input_port_value_name
-        )
-
-        in_node = self._nodes[input_node_name]
-        in_port = in_node.inputs[in_port_name]
-
-        out_port.unsubscribe(id(in_port))
-
         edge_key = (
             f"{output_node_name}.{output_port_name}",
             f"{input_node_name}.{input_port_value_name}",
         )
-        del self._edges[edge_key]
-
-        self._source_port_to_edges[f"{output_node_name}.{output_port_name}"].remove(
-            edge_key
-        )
-        self._target_port_to_edges[f"{input_node_name}.{input_port_value_name}"].remove(
-            edge_key
-        )
+        if self._edges.pop(edge_key).valid:
+            in_port_name, _ = self._parse_port_value_name(input_port_value_name)
+            self._nodes[output_node_name].outputs[output_port_name].unsubscribe(
+                id(self._nodes[input_node_name].inputs[in_port_name])
+            )
+        self._source_port_to_edges[edge_key[0]].remove(edge_key)
+        self._target_port_to_edges[edge_key[1]].remove(edge_key)
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
 
     def disconnect_all_from_node_input(self, node_name: str, node_port_name: str):
+        """Drop every edge into a node's input port, the invalid ones too (the
+        node takes the port away). The port may be gone already."""
         node = self._nodes.get(node_name)
         if node is None:
             return
-
-        node_port = node.inputs[node_port_name]
-
-        target_keys = [
-            f"{node_name}.{node_port_name}",
-            *(
-                f"{node_name}.{node_port_name}.{index}"
-                for index in range(len(node_port.value_type_list))
-            ),
-        ]
-
-        for edge_key in itertools.chain(
-            *(
-                self._target_port_to_edges.get(target_key, [])
-                for target_key in target_keys
-            )
-        ):
-            source_node_name, source_port_name = edge_key[0].split(".")
-            if source_node_name == "":
-                source_port = self.inputs[source_port_name]
-                source_port.unsubscribe(id(node_port))
-            else:
-                source_node = self._nodes[source_node_name]
-                source_port = source_node.outputs[source_port_name]
-                source_port.unsubscribe(id(node_port))
-
-            del self._edges[edge_key]
-            self._source_port_to_edges[edge_key[0]].remove(edge_key)
-
-        for target_key in target_keys:
-            self._target_port_to_edges[target_key] = []
-
-        if self._persist is not None:
-            self._persist.update_edges(self._edges)
+        port = node.inputs.get(node_port_name)
+        edge_keys = (
+            self._find_edges_into_node_input(node_name, node_port_name, len(port.value_type_list))
+            if port is not None
+            else []
+        )
+        kept = self._kept_input_flags.get(node_name)
+        if kept:
+            kept.pop(node_port_name, None)
+            if not kept:
+                del self._kept_input_flags[node_name]
+        ends = self._missing_port_ends.get(node_name)
+        if ends:
+            # Edges into values the port does not have (or into the port that is gone)
+            whole_port = f"{node_name}.{node_port_name}"
+            one_value = whole_port + "."
+            at_port = [end for end in ends if not end[0] and (end[1] == whole_port or end[1].startswith(one_value))]
+            if at_port:
+                ends.difference_update(at_port)
+                if not ends:
+                    del self._missing_port_ends[node_name]
+                edge_keys = list(dict.fromkeys(edge_keys + self._find_edges_at_ends(at_port)))
+        if edge_keys:
+            self._disconnect(edge_keys)
 
     def disconnect_all_from_node_output(self, node_name: str, node_port_name: str):
-        node = self._nodes.get(node_name)
-        if node is None:
+        """Drop every edge from a node's output port, the invalid ones too (the
+        node takes the port away). The port may be gone already: then every
+        edge from it is invalid."""
+        source_key = f"{node_name}.{node_port_name}"
+        ends = self._missing_port_ends.get(node_name)
+        if ends:
+            ends.discard((True, source_key))
+            if not ends:
+                del self._missing_port_ends[node_name]
+        source_port = self._nodes[node_name].outputs.get(node_port_name)
+        edge_keys = self._source_port_to_edges.pop(source_key, None)
+        if not edge_keys:
             return
-
-        node_port = node.outputs[node_port_name]
-
-        for edge_key in self._source_port_to_edges.get(
-            f"{node_name}.{node_port_name}", []
-        ):
-            target_node_name, target_port_value_name = edge_key[1].split(".", 1)
-            target_port_name, target_port_value_index = self._parse_port_value_name(
-                target_port_value_name
-            )
-            if target_node_name == "":
-                target_port = self.outputs[target_port_name]
-                node_port.unsubscribe(id(target_port))
-            else:
-                target_node = self._nodes[target_node_name]
-                target_port = target_node.inputs[target_port_name]
-                node_port.unsubscribe(id(target_port))
-
-            del self._edges[edge_key]
-
+        for edge_key in edge_keys:
+            if self._edges.pop(edge_key).valid:
+                target_port, _ = self._edge_target_port(edge_key)
+                source_port.unsubscribe(id(target_port))
             self._target_port_to_edges[edge_key[1]].remove(edge_key)
-
-        self._source_port_to_edges[f"{node_name}.{node_port_name}"] = []
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
+
+    # -- edges at a port a node does not have -------------------------------------------
+    #
+    # An edge whose port (or value) its node does not have is kept as an
+    # invalid edge, and the definition is not rewritten: the wiring is a rescue
+    # for when the port is back (a plugin's ports changed, the graph a node
+    # follows lost a port). Such a port comes about in three ways only, and
+    # there the graph keeps what it needs to find the edges again:
+    #
+    # - an edge a loader cannot make (add_invalid_edge);
+    # - a port that goes for a reason outside the node (keep_wiring_of_node_*);
+    # - an input whose values become fewer (reconnect_edges_for_replaced_input).
+    #
+    # It keeps the ends of the edges there (_missing_port_ends) and an input's
+    # dispatch flags (_kept_input_flags), so that nothing else has to look at
+    # every edge: a node that goes takes those edges with it. The ends are
+    # never too few, but may be more than there are: an end whose record went
+    # since, or whose port came back without the graph (a node assigns its own
+    # ports). Who uses them looks again (is the port there, is the value).
+    #
+    # Among the edges of one source port, an edge that delivers again does so
+    # as one connected at that moment (a port calls its subscribers in the
+    # order they are held, and unsubscribing moves the last one into the gap):
+    # the order of the definition is back when the graph is built again.
+
+    @classmethod
+    def _has_end(cls, node: BaseNode | None, is_source: bool, place: str) -> bool:
+        """Whether a node has the place an edge's end names (``place``: the end
+        without the node, "port" or "port.N"): the port, and for an input the
+        value."""
+        if node is None:
+            return False
+        if is_source:
+            return place in node.outputs
+        try:
+            port_name, value_index = cls._parse_port_value_name(place)
+        except ValueError:
+            return False
+        port = node.inputs.get(port_name)
+        return port is not None and (value_index is None or value_index < len(port.value_type_list))
+
+    def _find_edges_at_ends(self, ends: Iterable[tuple[bool, str]]) -> list[tuple[str, str]]:
+        """The edges at the given ends (an end whose edges went finds none)."""
+        edge_keys: list[tuple[str, str]] = []
+        for is_source, end in ends:
+            edge_keys += (self._source_port_to_edges if is_source else self._target_port_to_edges).get(end, ())
+        return edge_keys
+
+    def _invalidate_edges(self, edge_keys: Iterable[tuple[str, str]]):
+        for edge_key in edge_keys:
+            edge = self._edges[edge_key]
+            if edge.valid:
+                target_port, _ = self._edge_target_port(edge_key)
+                self._edge_source_port(edge_key).unsubscribe(id(target_port))
+                edge.valid = False
+
+    def _reconnect_invalid_edges(self, edge_keys: Iterable[tuple[str, str]]):
+        passed_on = False
+        for edge_key in edge_keys:
+            # (What a passed value sets off may drop an edge that is still to come)
+            edge = self._edges.get(edge_key)
+            if edge is None or edge.valid:
+                continue
+            try:
+                source_port = self._edge_source_port(edge_key)
+                target_port, value_index = self._edge_target_port(edge_key)
+            except (KeyError, ValueError):
+                continue  # a port is not there (or the key names no value)
+            if source_port.has_callback(id(target_port)):
+                continue  # another edge joins the two ports already
+            edge_cb = self._make_edge_callback(source_port, target_port, value_index)
+            if edge_cb is None:
+                continue
+            source_port.subscribe(id(target_port), edge_cb)
+            edge.valid = True
+            # An edge that is made passes the latest values of its source on
+            if source_port.current_values is not None:
+                edge_cb(source_port.current_values)
+                passed_on = True
+        if passed_on:
+            self.flush_outputs()
+
+    def keep_wiring_of_node_input(self, node_name: str, node_port_name: str):
+        """A node's input port is about to go for a reason outside the node:
+        its edges stay as invalid edges (valid or not, whatever their other
+        end), and the graph keeps their ends and the port's dispatch flags.
+        Called while the port is still there."""
+        port = self._nodes[node_name].inputs[node_port_name]
+        edge_keys = self._find_edges_into_node_input(node_name, node_port_name, len(port.value_type_list))
+        if edge_keys:
+            self._invalidate_edges(edge_keys)
+            ends = self._missing_port_ends.setdefault(node_name, set())
+            for edge_key in edge_keys:
+                ends.add((False, edge_key[1]))
+        if any(port.dispatch_flags):
+            # (The port goes: its list is handed over)
+            self._kept_input_flags.setdefault(node_name, {})[node_port_name] = port.dispatch_flags
+
+    def keep_wiring_of_node_output(self, node_name: str, node_port_name: str):
+        """A node's output port is about to go for a reason outside the node:
+        its edges stay as invalid edges and the graph keeps their end. Called
+        while the port is still there."""
+        source_key = f"{node_name}.{node_port_name}"
+        edge_keys = self._source_port_to_edges.get(source_key)
+        if edge_keys:
+            self._invalidate_edges(edge_keys)
+            self._missing_port_ends.setdefault(node_name, set()).add((True, source_key))
+
+    def restore_wiring_of_node_input(self, node_name: str, port: StaticTypeInputPort):
+        """A node's input port came (back): it takes the dispatch flags kept
+        for it when the number of values is the same, and the invalid edges
+        into it deliver again where they can (each passes its source's latest
+        values on). Called once the port is the node's."""
+        kept = self._kept_input_flags.get(node_name)
+        if kept is not None:
+            flags = kept.pop(port.name, None)
+            if not kept:
+                del self._kept_input_flags[node_name]
+            if flags is not None and len(flags) == len(port.dispatch_flags):
+                port.dispatch_flags = flags
+        value_count = len(port.value_type_list)
+        ends = self._missing_port_ends.get(node_name)
+        if ends:
+            # The ends at the port and at its values are not missing any more
+            whole_port = f"{node_name}.{port.name}"
+            node = self._nodes[node_name]
+            start = len(node_name) + 1
+            ends.difference_update(
+                [
+                    end
+                    for end in ends
+                    if not end[0]
+                    and (end[1] == whole_port or end[1].startswith(whole_port + "."))
+                    and self._has_end(node, False, end[1][start:])
+                ]
+            )
+            if not ends:
+                del self._missing_port_ends[node_name]
+        self._reconnect_invalid_edges(
+            self._find_edges_into_node_input(node_name, port.name, value_count)
+        )
+
+    def restore_wiring_of_node_output(self, node_name: str, port: StaticTypeOutputPort):
+        """A node's output port came (back): the invalid edges from it deliver
+        again where they can. Called once the port is the node's."""
+        source_key = f"{node_name}.{port.name}"
+        ends = self._missing_port_ends.get(node_name)
+        if ends:
+            ends.discard((True, source_key))
+            if not ends:
+                del self._missing_port_ends[node_name]
+        edge_keys = self._source_port_to_edges.get(source_key)
+        if edge_keys:
+            # (A copy: an edge made valid passes values on, and what that sets
+            # off may add or drop edges of this port)
+            self._reconnect_invalid_edges(list(edge_keys))
+
+    def keep_input_dispatch_flags(self, node_name: str, port_name: str, flags: list[bool]):
+        """Keep the dispatch flags a definition stores for an input port the
+        node does not have (a loader): the port takes them when it comes (as
+        restore_wiring_of_node_input). Flags that are all off are not kept,
+        as they are not stored."""
+        if any(flags):
+            self._kept_input_flags.setdefault(node_name, {})[port_name] = list(flags)
+
+    def read_kept_input_dispatch_flags(self, node_name: str) -> dict[str, list[bool]] | None:
+        """The dispatch flags kept for input ports the node does not have (by
+        port; None: none). For who writes the node's definition."""
+        return self._kept_input_flags.get(node_name)
+
+    def disconnect_all_from_missing_node_ports(self, node_name: str):
+        """Drop the edges at ports the node does not have, and the dispatch
+        flags kept for them: for a change of the node's own setting (it follows
+        something else now), whose wiring is not kept. The edges into values
+        beyond a port it has stay (a rescue, as at a load)."""
+        self._kept_input_flags.pop(node_name, None)
+        ends = self._missing_port_ends.pop(node_name, None)
+        if ends is None:
+            return
+        node = self._nodes[node_name]
+        start = len(node_name) + 1
+        at_missing_ports: list[tuple[bool, str]] = []
+        beyond_values: set[tuple[bool, str]] = set()
+        for end in ends:
+            is_source, end_key = end
+            place = end_key[start:]
+            if (place in node.outputs) if is_source else (place.partition(".")[0] in node.inputs):
+                if not self._has_end(node, is_source, place):
+                    beyond_values.add(end)
+                # (else the place is there again: nothing is missing)
+            else:
+                at_missing_ports.append(end)
+        if beyond_values:
+            self._missing_port_ends[node_name] = beyond_values
+        edge_keys = list(dict.fromkeys(self._find_edges_at_ends(at_missing_ports)))
+        if edge_keys:
+            self._disconnect(edge_keys)
 
     def reconnect_edges_for_replaced_input(
         self,
@@ -913,59 +1241,44 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         Compatible edges get re-subscribed to the new port.
         Incompatible edges are marked invalid (no callback, edge record preserved).
         """
-        port_key = f"{node_name}.{old_port.name}"
-
-        # Full-port edges (value_index=None)
-        for edge_key in self._target_port_to_edges.get(port_key, []):
-            source_node_name, source_port_name = edge_key[0].split(".")
-
-            if source_node_name == "":
-                source_port = self.inputs[source_port_name]
-            else:
-                source_port = self._nodes[source_node_name].outputs[source_port_name]
-
-            source_port.unsubscribe(id(old_port))
-            compatible = port_is_connectable(source_port, new_port)
-            if compatible:
-                source_port.subscribe(
-                    id(new_port),
-                    make_edge_dispatch(source_port, new_port) or new_port.dispatch,
-                )
-            self._edges[edge_key].valid = compatible
-
-        # Sub-value edges (value_index=0, 1, ...)
-        for index in range(len(old_port.value_type_list)):
-            sub_key = f"{port_key}.{index}"
-            for edge_key in self._target_port_to_edges.get(sub_key, []):
-                source_node_name, source_port_name = edge_key[0].split(".")
-
-                if source_node_name == "":
-                    source_port = self.inputs[source_port_name]
-                else:
-                    source_port = self._nodes[source_node_name].outputs[
-                        source_port_name
-                    ]
-
+        # The edges that deliver now come first: an invalid edge is made only
+        # where no other edge joins the two ports
+        delivering: list[tuple[str, str]] = []
+        waiting: list[tuple[str, str]] = []
+        new_count = len(new_port.value_type_list)
+        value_count = max(len(old_port.value_type_list), new_count)
+        for edge_key in self._find_edges_into_node_input(node_name, old_port.name, value_count):
+            (delivering if self._edges[edge_key].valid else waiting).append(edge_key)
+        whole_port = f"{node_name}.{old_port.name}"
+        index_start = len(whole_port) + 1
+        ends = self._missing_port_ends.get(node_name)
+        for edge_key in delivering + waiting:
+            edge = self._edges[edge_key]
+            target_key = edge_key[1]
+            value_index = None if target_key == whole_port else int(target_key[index_start:])
+            # A value the new port does not have, or has (again): whatever the edge's source
+            if value_index is not None:
+                if value_index >= new_count:
+                    if ends is None:
+                        ends = self._missing_port_ends.setdefault(node_name, set())
+                    ends.add((False, target_key))
+                elif ends is not None:
+                    ends.discard((False, target_key))
+            try:
+                source_port = self._edge_source_port(edge_key)
+            except (KeyError, ValueError):
+                continue  # an invalid edge: its source is not there (or its key names none)
+            if edge.valid:
                 source_port.unsubscribe(id(old_port))
-
-                if index < len(new_port.value_type_list):
-                    compatible = port_is_connectable_with_index(
-                        source_port, new_port, index
-                    )
-                else:
-                    compatible = False
-
-                if compatible:
-                    source_port.subscribe(
-                        id(new_port),
-                        make_index_dispatch(source_port, new_port, index)
-                        or (
-                            lambda values, idx=index: new_port.receive_value_with_index(
-                                idx, values
-                            )
-                        ),
-                    )
-                self._edges[edge_key].valid = compatible
+                edge.valid = False
+            elif source_port.has_callback(id(new_port)):
+                continue  # another edge joins the two ports already
+            edge_cb = self._make_edge_callback(source_port, new_port, value_index)
+            if edge_cb is not None:
+                source_port.subscribe(id(new_port), edge_cb)
+                edge.valid = True
+        if ends is not None and not ends:
+            del self._missing_port_ends[node_name]
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -981,61 +1294,35 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         Compatible edges get re-subscribed from the new port.
         Incompatible edges are marked invalid (no callback, edge record preserved).
         """
-        source_key = f"{node_name}.{old_port.name}"
-
-        for edge_key in self._source_port_to_edges.get(source_key, []):
-            target_node_name, target_port_value_name = edge_key[1].split(".", 1)
-            target_port_name, target_value_index = self._parse_port_value_name(
-                target_port_value_name
-            )
-
-            if target_node_name == "":
-                # Graph output — full-port connection only (no sub-value)
-                target_output = self.outputs[target_port_name]
-                old_port.unsubscribe(id(target_output))
-                compatible = port_is_connectable(new_port, target_output)
-                if compatible:
-                    new_port.subscribe(
-                        id(target_output),
-                        make_edge_dispatch(new_port, target_output)
-                        or target_output.dispatch,
-                    )
-                self._edges[edge_key].valid = compatible
-                continue
-
-            # Node input — type narrowed to StaticTypeInputPort
-            target_input = self._nodes[target_node_name].inputs[target_port_name]
-            old_port.unsubscribe(id(target_input))
-
-            if target_value_index is None:
-                compatible = port_is_connectable(new_port, target_input)
-                if compatible:
-                    new_port.subscribe(
-                        id(target_input),
-                        make_edge_dispatch(new_port, target_input)
-                        or target_input.dispatch,
-                    )
-            else:
-                compatible = port_is_connectable_with_index(
-                    new_port, target_input, target_value_index
-                )
-                if compatible:
-                    new_port.subscribe(
-                        id(target_input),
-                        make_index_dispatch(new_port, target_input, target_value_index)
-                        or (
-                            lambda values, idx=target_value_index: target_input.receive_value_with_index(
-                                idx, values
-                            )
-                        ),
-                    )
-            self._edges[edge_key].valid = compatible
+        # (The same order and rule as for a replaced input)
+        delivering: list[tuple[str, str]] = []
+        waiting: list[tuple[str, str]] = []
+        for edge_key in self._find_edges_from_node_output(node_name, old_port.name):
+            (delivering if self._edges[edge_key].valid else waiting).append(edge_key)
+        for edge_key in delivering + waiting:
+            edge = self._edges[edge_key]
+            try:
+                target_port, value_index = self._edge_target_port(edge_key)
+            except (KeyError, ValueError):
+                continue  # an invalid edge: its target is not there (or its key names no value)
+            if edge.valid:
+                old_port.unsubscribe(id(target_port))
+                edge.valid = False
+            elif new_port.has_callback(id(target_port)):
+                continue  # another edge joins the two ports already
+            edge_cb = self._make_edge_callback(new_port, target_port, value_index)
+            if edge_cb is not None:
+                new_port.subscribe(id(target_port), edge_cb)
+                edge.valid = True
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
 
     def add_invalid_edge(self, source_key: str, target_key: str):
-        """Add an edge record without callback subscription (invalid/disabled edge)."""
+        """Keep an edge that cannot be made (a loader): a record without a
+        callback, an invalid edge. An end at a port or value its node does not
+        have is kept with the node (see "edges at a port a node does not
+        have"). Keys of any form are taken: nothing raises."""
         edge_key = (source_key, target_key)
         if edge_key in self._edges:
             return
@@ -1044,52 +1331,14 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         self._source_port_to_edges.setdefault(source_key, []).append(edge_key)
         self._target_port_to_edges.setdefault(target_key, []).append(edge_key)
 
+        for is_source, end in ((True, source_key), (False, target_key)):
+            node_name, dot, place = end.partition(".")
+            # (An end of the graph's own ports, or one that names no node, is kept with no node)
+            if dot and node_name and not self._has_end(self._nodes.get(node_name), is_source, place):
+                self._missing_port_ends.setdefault(node_name, set()).add((is_source, end))
+
         if self._persist is not None:
             self._persist.update_edges(self._edges)
-
-    def source_values(self, node_name: str, port_name: str):
-        """The latest values the source of a node's input holds: a graph input or a node's output.
-
-        None when the input has no valid edge or its source has sent nothing yet.
-        """
-        for edge_key in self._target_port_to_edges.get(f"{node_name}.{port_name}", ()):
-            if not self._edges[edge_key].valid:
-                continue
-            source_node, source_port = edge_key[0].split(".", 1)
-            if source_node == "":
-                port = self.inputs.get(source_port)
-            else:
-                node = self.nodes.get(source_node)
-                port = node.outputs.get(source_port) if node is not None else None
-            if port is not None and port.current_values is not None:
-                return port.current_values
-        return None
-
-    def connect_invalid_edges(self, node_name: str):
-        """Try again the edges of ``node_name`` that are recorded as invalid.
-
-        For a node whose ports appear later than its edges (a GraphProxy
-        whose target was not there when the graph was loaded). An edge that
-        still cannot be made stays recorded as invalid.
-        """
-        for source_key, target_key in [key for key, edge in self._edges.items() if not edge.valid]:
-            source_node, source_port = source_key.split(".", 1)
-            target_node, target_port = target_key.split(".", 1)
-            if node_name not in (source_node, target_node):
-                continue
-            edge_key = (source_key, target_key)
-            del self._edges[edge_key]
-            self._source_port_to_edges[source_key].remove(edge_key)
-            self._target_port_to_edges[target_key].remove(edge_key)
-            try:
-                if source_node == "":
-                    self.connect_input_to_node(source_port, target_node, target_port)
-                elif target_node == "":
-                    self.connect_node_to_output(source_node, source_port, target_port)
-                else:
-                    self.connect_nodes(source_node, source_port, target_node, target_port)
-            except (KeyError, ValueError):
-                self.add_invalid_edge(source_key, target_key)
 
     def notify_node_updated(self, node: BaseNode):
         if self._persist is None:
@@ -1104,14 +1353,68 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         self._persist.update_properties(node)
 
 
+# A node whose ports follow something outside its graph gives and takes them
+# with the four functions below: a port that goes leaves its wiring as invalid
+# edges, and takes it back when it comes (see "edges at a port a node does not
+# have"). A node that takes a port away by its own setting drops the port's
+# edges instead (BaseNodeGraph.disconnect_all_from_node_input / _output).
+
+
+def add_node_input_port(node: BaseNode, new_input: StaticTypeInputPort):
+    """Give a node an input port while its graph runs: it takes the dispatch
+    flags kept for it, and the invalid edges into it deliver again where they
+    can."""
+    node.inputs[new_input.name] = new_input
+
+    if node.parent_graph is not None:
+        node.parent_graph.restore_wiring_of_node_input(node.name, new_input)
+
+
+def remove_node_input_port(node: BaseNode, port_name: str):
+    """Take an input port from a node while its graph runs, for a reason
+    outside the node: its edges stay as invalid edges, its dispatch flags are
+    kept (see ``add_node_input_port``)."""
+    if node.parent_graph is not None:
+        node.parent_graph.keep_wiring_of_node_input(node.name, port_name)
+
+    del node.inputs[port_name]
+
+
+def add_node_output_port(node: BaseNode, new_output: StaticTypeOutputPort):
+    """Give a node an output port while its graph runs: the invalid edges from
+    it deliver again where they can."""
+    node.outputs[new_output.name] = new_output
+
+    if node.parent_graph is not None:
+        node.parent_graph.restore_wiring_of_node_output(node.name, new_output)
+
+
+def remove_node_output_port(node: BaseNode, port_name: str):
+    """Take an output port from a node while its graph runs, for a reason
+    outside the node: its edges stay as invalid edges."""
+    if node.parent_graph is not None:
+        node.parent_graph.keep_wiring_of_node_output(node.name, port_name)
+
+    del node.outputs[port_name]
+
+
 def replace_node_input_port(
     node: BaseNode,
     old_input: StaticTypeInputPort,
     new_input: StaticTypeInputPort,
     port_callback: PortCallback | None = None,
 ):
+    """Put ``new_input`` in the place of ``old_input`` (its types changed).
+
+    The edges are re-evaluated for the new types, and the dispatch flags are
+    kept when the number of values is the same: they are a setting of the
+    port, not of its types.
+    """
     if old_input.has_callback(id(node)):
         old_input.unsubscribe(id(node))
+
+    if len(new_input.dispatch_flags) == len(old_input.dispatch_flags):
+        new_input.dispatch_flags = old_input.dispatch_flags  # (the old port goes: its list is handed over)
 
     if node.parent_graph is not None:
         node.parent_graph.reconnect_edges_for_replaced_input(
@@ -1146,8 +1449,26 @@ def replace_node_output_port(
 
 TGraph = TypeVar("TGraph", bound=BaseNodeGraph)
 
-# (graph name, the graph that was added | None when it was removed)
-GraphsChangedCallback: TypeAlias = Callable[[str, "BaseNodeGraph | None"], None]
+
+class GraphReferrer(ABC):
+    """The interface of a node that refers to other graphs of its flow.
+
+    An interface only: abstract methods, no state and no behavior. A node
+    class takes its behavior from one base (BaseNode) and may implement
+    interfaces like this one beside it: ``class X(BaseNode, GraphReferrer)``.
+
+    The flow asks the nodes that implement it, and no other node. The answer
+    comes from the properties alone, so that it is known for a definition
+    before any of its nodes is made (the order graphs are started in).
+    """
+
+    @classmethod
+    @abstractmethod
+    def find_referenced_graph_names(
+        cls, properties: dict[str, PropertyDataType]
+    ) -> tuple[str, ...]:
+        """Return the names of the graphs a node with these properties refers to."""
+        pass
 
 
 class BaseNodeFlow(Generic[TGraph]):
@@ -1157,27 +1478,21 @@ class BaseNodeFlow(Generic[TGraph]):
     flow the resolution scope for graph-to-graph references. Holds only the
     in-memory collection and its lifecycle; insertion order is preserved.
 
-    Graphs may come and go while the flow runs: ``subscribe_graphs_changed``
-    tells who references a graph by name (GraphProxyNode) when it is added
-    or removed.
+    References (the nodes that are a ``GraphReferrer``): a graph runs only
+    while the graphs it refers to run, and those are not exchanged under it.
+
+    - A reference is looked up with ``require_referenced_graph``: the graph
+      is in the flow, and referring to it makes no cycle.
+    - Who stops a graph asks ``find_referrers`` first: a graph others refer
+      to is not taken away under them.
+    - ``finalize`` ends a graph before the graphs it refers to.
+
+    ``add_graph`` and ``remove_graph`` do what they are told: keeping the
+    order (referred graphs are added first and removed last) is the caller's.
     """
 
     def __init__(self) -> None:
         self._graphs: dict[str, TGraph] = {}
-        self._graphs_changed_callbacks: dict[int, GraphsChangedCallback] = {}
-
-    def subscribe_graphs_changed(self, key: int, callback: GraphsChangedCallback):
-        """Register a callback fired after a graph is added (name, graph) and
-        when one is removed (name, None), before the removed graph is finalized."""
-        self._graphs_changed_callbacks[key] = callback
-
-    def unsubscribe_graphs_changed(self, key: int):
-        self._graphs_changed_callbacks.pop(key, None)
-
-    def _notify_graphs_changed(self, name: str, graph: "BaseNodeGraph | None"):
-        # A copy: a callback may bind ports, and with them (un)subscribe others
-        for callback in list(self._graphs_changed_callbacks.values()):
-            callback(name, graph)
 
     @property
     def graphs(self) -> dict[str, TGraph]:
@@ -1193,29 +1508,111 @@ class BaseNodeFlow(Generic[TGraph]):
     def add_graph(self, graph: TGraph) -> None:
         """Add a graph to this flow, keyed by ``graph.name``.
 
-        Sets the graph's ``parent_flow`` back-reference. Duplicate names
-        raise ValueError.
+        Sets the graph's ``parent_flow`` back-reference and tells the graph
+        (``notify_graph_added``: from here on it exchanges values with the
+        other graphs). Duplicate names raise ValueError.
+
+        When telling the graph raises (a reference of the graph does not
+        hold, a node fails on a value passed to it), the graph is not added
+        and the error is raised: it is the caller's again, as a graph that
+        was built and not added, to be finalized.
         """
         if graph.name in self._graphs:
             raise ValueError(f"Graph name already exists in flow: {graph.name}")
         self._graphs[graph.name] = graph
         graph.set_parent_flow(self)
-        self._notify_graphs_changed(graph.name, graph)
+        try:
+            graph.notify_graph_added()
+        except Exception:
+            del self._graphs[graph.name]
+            raise
 
     def remove_graph(self, name: str) -> TGraph | None:
         """Remove a graph by name, finalizing it and clearing parent_flow.
 
-        Returns the removed graph, or None if the name is unknown.
+        Returns the removed graph, or None if the name is unknown. Await the
+        graph's ``wait_finalized`` before starting what may need what its
+        nodes held.
         """
         graph = self._graphs.pop(name, None)
         if graph is None:
             return None
-        # First: who references it lets go while its ports still exist
-        self._notify_graphs_changed(name, None)
         graph.finalize()
         graph.set_parent_flow(None)
         return graph
 
     def finalize(self) -> None:
-        for graph in self._graphs.values():
-            graph.finalize()
+        """Finalize every graph, a graph before the graphs it refers to."""
+        references = {
+            name: self._find_referenced_graph_names(graph)
+            for name, graph in self._graphs.items()
+        }
+        remaining = dict(self._graphs)
+        while remaining:
+            referred = {
+                referred_name
+                for name in remaining
+                for referred_name in references[name]
+            }
+            # Nothing left refers to these. (No cycle can be made; were there
+            # one all the same, its graphs end in the order they were added.)
+            ending = [
+                graph for name, graph in remaining.items() if name not in referred
+            ] or list(remaining.values())
+            for graph in ending:
+                del remaining[graph.name]
+                graph.finalize()
+
+    # -- references between the graphs --------------------------------------------------
+
+    @staticmethod
+    def _find_referenced_graph_names(graph: BaseNodeGraph) -> list[str]:
+        """The graphs a graph's nodes refer to, each once, in the nodes' order."""
+        names: list[str] = []
+        for node in graph.nodes.values():
+            if isinstance(node, GraphReferrer):
+                for name in node.find_referenced_graph_names(node.properties):
+                    if name not in names:
+                        names.append(name)
+        return names
+
+    def find_referrers(self, name: str) -> list[str]:
+        """The graphs of the flow that have a node referring to graph ``name``."""
+        return [
+            graph.name
+            for graph in self._graphs.values()
+            if graph.name != name and name in self._find_referenced_graph_names(graph)
+        ]
+
+    def require_referenced_graph(self, referrer_name: str, name: str) -> TGraph:
+        """The graph ``name`` for a node of graph ``referrer_name`` to refer to.
+
+        ValueError, saying why, when the graph is not in the flow or the
+        reference would make a cycle (a graph referring to itself, or to one
+        that refers back to it through others). ``referrer_name`` is a name,
+        not a graph: the referrer may be a new definition, built beside the
+        graph the flow holds under that name.
+        """
+        graph = self._graphs.get(name)
+        if graph is None:
+            raise ValueError(f"Graph {name!r} is not in the flow")
+        if name == referrer_name:
+            raise ValueError(f"Graph {name!r} cannot refer to itself")
+        seen: set[str] = set()
+        pending = [name]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            held = self._graphs.get(current)
+            if held is None:
+                continue
+            referred = self._find_referenced_graph_names(held)
+            if referrer_name in referred:
+                raise ValueError(
+                    f"Graph {referrer_name!r} cannot refer to {name!r}: "
+                    f"{current!r} refers to {referrer_name!r}"
+                )
+            pending.extend(referred)
+        return graph

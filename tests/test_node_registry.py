@@ -21,3 +21,5 @@ def test_node_registry_register():
 
     node = registry.create_node("Test", "test_node")
     assert isinstance(node, TestNode)
+    # The class itself: what holds for every node of the type is asked of it
+    assert registry.node_definitions["Test"].node_class is TestNode

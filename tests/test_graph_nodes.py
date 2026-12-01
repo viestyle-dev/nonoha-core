@@ -1,6 +1,9 @@
-import numpy as np
+from pathlib import Path
 
-from nonoha_core.node import BaseNode, BaseNodeFlow, BaseNodeGraph
+import numpy as np
+import pytest
+
+from nonoha_core.node import BaseNode, BaseNodeFlow, BaseNodeGraph, NodeGraphPersist
 from nonoha_core.node_registry import NodeRegistry
 from nonoha_core.nodes import register_nodes
 from nonoha_core.nodes.graph_nodes import (
@@ -35,7 +38,7 @@ class DoubleNode(BaseNode):
 
 
 class FlushingGraph(BaseNodeGraph):
-    """Engine-like graph whose flush_outputs fires the flush subscribers."""
+    """Graph whose flush_outputs fires the flush subscribers (as a host's graph does)."""
 
     def flush_outputs(self):
         for callback in list(self._flush_outputs_callbacks.values()):
@@ -55,10 +58,10 @@ def make_target_graph(name: str, graph_cls=BaseNodeGraph) -> BaseNodeGraph:
 
 
 def make_proxy_setup(graph_cls=BaseNodeGraph):
-    """Flow with a target graph and a main graph holding a bound proxy.
+    """Flow with a target graph and a main graph holding a proxy of it.
 
     Emulates loader order: parent_flow is set on the main graph before it
-    is added to the flow, and the proxy binds via set_properties.
+    is added to the flow, and the proxy is given its target via set_properties.
     """
     flow = BaseNodeFlow()
     target = make_target_graph("target", graph_cls)
@@ -112,43 +115,14 @@ def test_proxy_forwards_input_to_target_and_back():
     np.testing.assert_array_equal(received[0][0], np.array([4.0]))
 
 
-def test_proxy_replays_current_values_on_bind():
-    flow = BaseNodeFlow()
-    target = make_target_graph("target")
-    flow.add_graph(target)
-    # Produce a value before the proxy binds
-    target.inputs["in"].dispatch([np.array([3.0], dtype=np.float64)])
-
-    main = BaseNodeGraph("main", {})
-    main.set_parent_flow(flow)
-    proxy = GraphProxyNode("proxy_1")
-    main.add_node(proxy)
-    proxy.set_properties({"graph_name": "target"})
-
-    assert proxy.outputs["out"].current_values is not None
-    np.testing.assert_array_equal(
-        proxy.outputs["out"].current_values[0], np.array([6.0])
-    )
-
-
-def test_proxy_rebinds_to_other_graph():
-    flow, target, main, proxy = make_proxy_setup()
-
-    other = BaseNodeGraph("other", {})
-    value_types = [PortValueType(DataType.Float64)]
-    other.add_input_port(StaticTypeInputPort("x", value_types))
-    other.add_output_port(StaticTypeOutputPort("y", value_types))
-    flow.add_graph(other)
+def test_proxy_takes_the_ports_of_another_target():
+    flow, _, _, proxy = make_proxy_setup()
+    flow.add_graph(_ported_graph("other", ["x"], ["y"]))
 
     proxy.set_properties({"graph_name": "other"})
 
     assert _proxied_inputs(proxy) == {"x"}
     assert set(proxy.outputs.keys()) == {"y"}
-    # Old target dispatches no longer reach the proxy
-    received: list[list] = []
-    proxy.outputs["y"].subscribe(1, lambda values: received.append(values))
-    target.inputs["in"].dispatch([np.array([1.0], dtype=np.float64)])
-    assert received == []
 
 
 def _ported_graph(name: str, inputs: list[str], outputs: list[str]) -> BaseNodeGraph:
@@ -181,11 +155,11 @@ def test_proxy_ports_are_in_the_target_graphs_order():
     assert list(proxy.outputs) == outputs
 
 
-def test_proxy_ports_follow_the_target_after_a_rebind():
-    """Rebound to a graph with more ports, the proxy lists them in that
-    graph's order (as a fresh start would), and a port both graphs have keeps
-    its connections."""
-    flow, _, main, proxy = make_proxy_setup()  # bound to "target": in -> out
+def test_proxy_ports_follow_another_target():
+    """Given a graph with more ports as its target, the proxy lists them in
+    that graph's order (as a fresh start would), and a port both graphs have
+    keeps its connections."""
+    flow, _, main, proxy = make_proxy_setup()  # of "target": in -> out
     value_types = [PortValueType(DataType.Float64)]
     main.add_input_port(StaticTypeInputPort("a", value_types))
     main.add_output_port(StaticTypeOutputPort("b", value_types))
@@ -208,26 +182,6 @@ def test_proxy_ports_follow_the_target_after_a_rebind():
     wide.outputs["out"].dispatch([np.array([7.0], dtype=np.float64)])
     assert len(received_b) == 1
     np.testing.assert_array_equal(received_b[0][0], np.array([7.0]))
-
-
-def test_proxy_missing_graph_clears_ports_without_raise():
-    _, _, _, proxy = make_proxy_setup()
-
-    proxy.set_properties({"graph_name": "no_such_graph"})
-
-    assert _proxied_inputs(proxy) == set()
-    assert proxy.outputs == {}
-
-
-def test_proxy_without_flow_stays_unbound():
-    graph = BaseNodeGraph("main", {})
-    proxy = GraphProxyNode("proxy_1")
-    graph.add_node(proxy)
-
-    proxy.set_properties({"graph_name": "target"})
-
-    assert _proxied_inputs(proxy) == set()
-    assert proxy.outputs == {}
 
 
 def test_proxy_flush_chain_with_flushing_host():
@@ -265,15 +219,19 @@ def test_proxy_data_flows_even_without_flush_firing():
 
 
 def test_proxy_finalize_unsubscribes_from_target():
-    _, target, _, proxy = make_proxy_setup(graph_cls=FlushingGraph)
+    _, target, main, proxy = make_proxy_setup(graph_cls=FlushingGraph)
+    flushes: list[int] = []
+    main.subscribe_flush_outputs(1, lambda: flushes.append(1))
 
     proxy._do_finalize()
 
     received: list[list] = []
     proxy.outputs["out"].subscribe(1, lambda values: received.append(values))
     target.inputs["in"].dispatch([np.array([1.0], dtype=np.float64)])
-    assert received == []
-    assert id(proxy) not in target._flush_outputs_callbacks
+    target.flush_outputs()
+    target.add_input_port(StaticTypeInputPort("more", [PortValueType(DataType.Float64)]))
+    assert received == [] and flushes == []
+    assert _proxied_inputs(proxy) == {"in"}  # the target's ports are not followed any more
 
 
 def test_graph_loaded_node_fires_on_notify():
@@ -511,104 +469,709 @@ def test_graph_properties_changed_node_emits_all_property_types():
     assert str(received[0][11][0]) == "hello"
 
 
+# -- the proxy as the connection between two graphs --------------------------------------
 
-# -- the target comes and goes while the flow runs ---------------------------------------
+
+class SendNode(BaseNode):
+    """Test node with one output it sends on when told to."""
+
+    def __init__(self, name: str):
+        super().__init__(name, "Send")
+        self._output = StaticTypeOutputPort("out", [PortValueType(DataType.Float64)])
+        self.outputs["out"] = self._output
+
+    def send(self, value: float):
+        self._output.dispatch([np.array([value])])
 
 
-def _main_with_proxy(flow: BaseNodeFlow, target_name: str = "target"):
-    """A main graph (in the flow) with a proxy and a doubling node wired around it:
-    main.in -> proxy.in, proxy.out -> Double_1.value -> main.out (edges are tried as a loader does)."""
+class KeepNode(BaseNode):
+    """Test node that keeps what its input receives (``fails``: it raises instead)."""
+
+    def __init__(self, name: str):
+        super().__init__(name, "Keep")
+        self.kept: list[float] = []
+        self.fails = False
+        port = StaticTypeInputPort("in", [PortValueType(DataType.Float64)])
+        port.subscribe(id(self), self._on_input)
+        self.inputs["in"] = port
+
+    def _on_input(self, values):
+        if self.fails:
+            raise RuntimeError(f"{self.name} fails")
+        self.kept.append(float(values[0][0]))
+
+
+class CountingPersist(NodeGraphPersist):
+    """Counts what a graph writes to its definition."""
+
+    def __init__(self):
+        self.writes = 0
+
+    @property
+    def data_dir_path(self) -> Path:
+        return Path(".")
+
+    def _count(self, *args):
+        self.writes += 1
+
+    add_input_port = remove_input_port = add_output_port = remove_output_port = _count
+    add_node = remove_node = update_edges = update_node = _count
+    update_properties = update_graph_properties = _count
+
+
+def make_keeping_target(name: str = "target") -> tuple[BaseNodeGraph, KeepNode]:
+    """Graph whose input "in" is kept by a node; its output "out" is sent on by the tests."""
+    graph = _ported_graph(name, ["in"], ["out"])
+    keep = KeepNode("Keep_1")
+    graph.add_node(keep)
+    graph.connect_input_to_node("in", "Keep_1", "in")
+    return graph, keep
+
+
+def build_main(
+    flow: BaseNodeFlow,
+    edges: tuple[str, ...] = ("Send_1.out > proxy_1.in", "proxy_1.out > Keep_1.in"),
+    sends: float | None = None,
+    persist: NodeGraphPersist | None = None,
+    graph_cls=BaseNodeGraph,
+) -> tuple[BaseNodeGraph, SendNode, GraphProxyNode, KeepNode]:
+    """Graph "main" as a loader builds it, not added to the flow: Send_1 > proxy_1
+    (of "target") > Keep_1. The nodes first (``sends``: what Send_1 holds by then),
+    then the edges in the given order."""
+    main = graph_cls("main", {})
+    main.set_parent_flow(flow)
+    if persist is not None:
+        main.set_persist(persist)
+    send, proxy, keep = SendNode("Send_1"), GraphProxyNode("proxy_1"), KeepNode("Keep_1")
+    for node in (send, proxy, keep):
+        main.add_node(node)
+    proxy.set_properties({"graph_name": "target"})
+    if sends is not None:
+        send.send(sends)
+    for edge in edges:
+        (source_node, source_port), (target_node, target_port) = (
+            key.split(".") for key in edge.split(" > ")
+        )
+        main.connect_nodes(source_node, source_port, target_node, target_port)
+    return main, send, proxy, keep
+
+
+def test_building_a_graph_with_a_proxy_reaches_no_other_graph():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    target.outputs["out"].dispatch([np.array([6.0])])
+
+    main, send, proxy, keep = build_main(flow, sends=1.0)
+    target.outputs["out"].dispatch([np.array([7.0])])
+    send.send(2.0)
+
+    # Built (as for a definition that is only looked at): nothing went either way
+    assert target_keep.kept == [] and keep.kept == []
+    assert proxy.outputs["out"].current_values is None
+    main.finalize()
+    assert target_keep.kept == [] and keep.kept == []
+
+
+@pytest.mark.parametrize(
+    "edges, kept_in_main",
+    [
+        # The edge into the proxy first: when the output opens, the target holds no newer output
+        (("Send_1.out > proxy_1.in", "proxy_1.out > Keep_1.in"), [6.0]),
+        (("proxy_1.out > Keep_1.in", "Send_1.out > proxy_1.in"), [6.0]),
+    ],
+)
+def test_entering_the_flow_passes_the_latest_values_once(edges, kept_in_main):
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    target.outputs["out"].dispatch([np.array([6.0])])
+    main, _, _, keep = build_main(flow, edges=edges, sends=1.0)
+
+    flow.add_graph(main)
+
+    assert target_keep.kept == [1.0]
+    assert keep.kept == kept_in_main
+
+
+def test_the_proxys_ports_open_in_the_order_of_the_graphs_edges():
+    """As if the proxy's edges were made when the graph enters the flow: what an
+    opened port sets off passes only the ports opened before it."""
+    for edges, kept_in_main in (
+        # The input first: the target answers (doubles) while the output is still closed,
+        # and the output then passes that answer on, once
+        (("Send_1.out > proxy_1.in", "proxy_1.out > Keep_1.in"), [2.0]),
+        # The output first: it passes what the target held, then the answer as it comes
+        (("proxy_1.out > Keep_1.in", "Send_1.out > proxy_1.in"), [6.0, 2.0]),
+    ):
+        flow = BaseNodeFlow()
+        target = make_target_graph("target")  # in > doubled > out
+        flow.add_graph(target)
+        target.inputs["in"].dispatch([np.array([3.0])])  # the target holds 6.0 on "out"
+        main, _, _, keep = build_main(flow, edges=edges, sends=1.0)
+
+        flow.add_graph(main)
+
+        assert keep.kept == kept_in_main
+
+
+def test_values_pass_at_once_while_the_graph_is_in_the_flow():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    main, send, _, keep = build_main(flow)
+    flow.add_graph(main)
+
+    # Before any node of main is activated: every value, not only the latest
+    send.send(1.0)
+    send.send(2.0)
+    target.outputs["out"].dispatch([np.array([7.0])])
+
+    assert target_keep.kept == [1.0, 2.0]
+    assert keep.kept == [7.0]
+
+
+def test_a_proxy_given_its_target_in_a_running_graph_opens_at_once():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    target.outputs["out"].dispatch([np.array([6.0])])
+    main = BaseNodeGraph("main", {})
+    flow.add_graph(main)
+    proxy = GraphProxyNode("proxy_1")
+    main.add_node(proxy)
+
+    proxy.set_properties({"graph_name": "target"})
+
+    np.testing.assert_array_equal(proxy.outputs["out"].current_values[0], np.array([6.0]))
+    proxy.inputs["in"].dispatch([np.array([1.0])])
+    assert target_keep.kept == [1.0]
+
+
+def test_the_same_target_applied_again_passes_nothing_again():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    target.outputs["out"].dispatch([np.array([6.0])])
+    main, _, proxy, keep = build_main(flow, sends=1.0)
+    flow.add_graph(main)
+
+    proxy.set_properties({"graph_name": "target"})
+
+    assert target_keep.kept == [1.0]
+    assert keep.kept == [6.0]
+
+
+def test_a_graph_that_is_not_in_the_flow_is_refused_and_nothing_changes():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    main, send, proxy, _ = build_main(flow)
+    flow.add_graph(main)
+
+    with pytest.raises(ValueError, match="'no_such_graph' is not in the flow"):
+        proxy.set_properties({"graph_name": "no_such_graph"})
+
+    assert proxy.properties["graph_name"] == "target"
+    assert _proxied_inputs(proxy) == {"in"} and set(proxy.outputs) == {"out"}
+    send.send(1.0)
+    assert target_keep.kept == [1.0]
+    flow.finalize()  # and the node is whole: it ends as any other
+
+
+def test_a_proxy_without_a_flow_takes_no_target():
+    graph = BaseNodeGraph("main", {})
+    proxy = GraphProxyNode("proxy_1")
+    graph.add_node(proxy)
+
+    with pytest.raises(ValueError, match="no flow"):
+        proxy.set_properties({"graph_name": "target"})
+    proxy.set_properties({"graph_name": ""})  # no target is no reference
+
+    assert _proxied_inputs(proxy) == set() and proxy.outputs == {}
+
+
+def test_a_graph_refers_neither_to_itself_nor_in_a_cycle():
+    flow = BaseNodeFlow()
+    flow.add_graph(_ported_graph("a", ["in"], ["out"]))
+    b = _ported_graph("b", [], [])
+    b.set_parent_flow(flow)
+    to_a = GraphProxyNode("proxy_1")
+    b.add_node(to_a)
+    to_a.set_properties({"graph_name": "a"})
+    flow.add_graph(b)
+
+    # A new definition of "a", built beside the one that runs
+    new_a = BaseNodeGraph("a", {})
+    new_a.set_parent_flow(flow)
+    proxy = GraphProxyNode("proxy_1")
+    new_a.add_node(proxy)
+
+    with pytest.raises(ValueError, match="cannot refer to itself"):
+        proxy.set_properties({"graph_name": "a"})
+    with pytest.raises(ValueError, match="'b' refers to 'a'"):
+        proxy.set_properties({"graph_name": "b"})
+    assert proxy.properties["graph_name"] == ""
+
+
+def test_without_a_target_the_proxy_has_no_ports_and_no_edges():
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    main, _, proxy, _ = build_main(flow)
+    flow.add_graph(main)
+
+    proxy.set_properties({"graph_name": ""})
+
+    assert _proxied_inputs(proxy) == set() and proxy.outputs == {}
+    assert list(main.get_edges()) == []
+
+
+def test_a_new_target_keeps_only_the_edges_at_ports_it_has_too():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    other = _ported_graph("other", ["in"], ["result"])
+    other_received: list[float] = []
+    other.inputs["in"].subscribe(1, lambda values: other_received.append(float(values[0][0])))
+    flow.add_graph(other)
+    main, send, proxy, _ = build_main(flow)
+    flow.add_graph(main)
+    send.send(1.0)
+
+    proxy.set_properties({"graph_name": "other"})
+
+    # The edge into "in" is kept and gives the new target its source's latest value;
+    # the edge from "out" has no port to be at any more
+    assert list(main.get_edges()) == [("Send_1.out", "proxy_1.in")]
+    assert other_received == [1.0]
+    send.send(2.0)
+    assert other_received == [1.0, 2.0] and target_keep.kept == [1.0]
+
+
+def test_the_proxy_follows_the_ports_the_target_gets_and_loses_while_it_runs():
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    main, _, proxy, _ = build_main(flow)
+    flow.add_graph(main)
+    value_types = [PortValueType(DataType.Float64)]
+
+    target.add_input_port(StaticTypeInputPort("more", value_types))
+    target.add_output_port(StaticTypeOutputPort("extra", value_types))
+    assert list(proxy.inputs) == ["@graph_name", "in", "more"]
+    assert list(proxy.outputs) == ["out", "extra"]
+
+    extra = target.outputs["extra"]
+    extra.dispatch([np.array([5.0])])
+    np.testing.assert_array_equal(proxy.outputs["extra"].current_values[0], np.array([5.0]))
+
+    target.remove_input_port("more")
+    target.remove_output_port("extra")
+    assert list(proxy.inputs) == ["@graph_name", "in"]
+    assert list(proxy.outputs) == ["out"]
+    assert not extra.has_callback(id(proxy))  # the port that left passes nothing on
+
+
+def test_an_edge_at_a_port_the_target_lost_waits_and_delivers_again_when_it_is_back():
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    main, send, proxy, keep = build_main(flow)
+    flow.add_graph(main)
+    send.send(1.0)
+    persist = CountingPersist()
+    main.set_persist(persist)
+    edges = list(main.get_edges())
+
+    target.remove_input_port("in")
+    target.remove_output_port("out")
+
+    # The wiring is main's own: it waits, and nothing of main's definition is written
+    assert _proxied_inputs(proxy) == set() and proxy.outputs == {}
+    assert list(main.get_edges()) == edges
+    assert [edge.valid for edge in main._edges.values()] == [False, False]
+    send.send(2.0)
+
+    value_types = [PortValueType(DataType.Float64)]
+    received: list[float] = []
+    port = StaticTypeInputPort("in", value_types)
+    port.subscribe(1, lambda values: received.append(float(values[0][0])))
+    target.add_input_port(port)
+    target.add_output_port(StaticTypeOutputPort("out", value_types))
+
+    # Back in place, and each passes its source's latest value on once
+    assert list(main.get_edges()) == edges
+    assert [edge.valid for edge in main._edges.values()] == [True, True]
+    assert received == [2.0]
+    target.outputs["out"].dispatch([np.array([9.0])])
+    assert keep.kept == [9.0]
+    assert persist.writes == 0
+
+
+def test_nothing_passes_after_the_proxys_graph_left_the_flow():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    main, send, proxy, keep = build_main(flow)
+    flow.add_graph(main)
+
+    flow.remove_graph("main")
+
+    send.send(1.0)
+    proxy.inputs["in"].dispatch([np.array([2.0])])
+    target.outputs["out"].dispatch([np.array([3.0])])
+    target.add_input_port(StaticTypeInputPort("more", [PortValueType(DataType.Float64)]))
+    assert target_keep.kept == [] and keep.kept == []
+    assert _proxied_inputs(proxy) == {"in"}  # the target's ports are not followed any more
+
+
+# -- the connection opens as a whole, and only while the reference holds -------------------
+
+
+def test_a_graph_whose_proxy_cannot_open_is_not_added_and_can_be_added_again():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    main, send, _, keep = build_main(flow, sends=1.0)
+    target_keep.fails = True  # a node of the target raises on the value passed to it
+
+    with pytest.raises(RuntimeError, match="Keep_1 fails"):
+        flow.add_graph(main)
+
+    # Not added, and the connection is closed again: nothing passes either way
+    assert flow.get_graph("main") is None and not main.is_in_flow
+    target_keep.fails = False
+    send.send(2.0)
+    target.outputs["out"].dispatch([np.array([7.0])])
+    assert target_keep.kept == [] and keep.kept == []
+
+    flow.add_graph(main)
+
+    assert target_keep.kept == [2.0] and keep.kept == [7.0]
+
+
+def test_a_graph_is_not_added_while_the_target_of_a_proxy_is_not_in_the_flow():
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    main, _, _, keep = build_main(flow, sends=1.0)
+    flow.remove_graph("target")  # it left after the name was applied
+
+    with pytest.raises(ValueError, match="proxy_1: Graph 'target' is not in the flow"):
+        flow.add_graph(main)
+    assert flow.get_graph("main") is None
+
+    # The target is the graph of that name that is there when main is added
+    again, again_keep = make_keeping_target()
+    flow.add_graph(again)
+    again.outputs["out"].dispatch([np.array([8.0])])
+    flow.add_graph(main)
+
+    assert again_keep.kept == [1.0] and keep.kept == [8.0]
+    assert flow.find_referrers("target") == ["main"]
+
+
+def test_the_proxy_has_the_ports_the_target_has_when_its_graph_is_added():
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    main, _, proxy, _ = build_main(flow)
+    # After main was built: the target's ports change
+    target.add_output_port(StaticTypeOutputPort("extra", [PortValueType(DataType.Float64)]))
+    target.remove_output_port("out")
+
+    flow.add_graph(main)
+
+    assert list(proxy.outputs) == ["extra"]
+    assert [(key, edge.valid) for key, edge in main._edges.items()] == [
+        (("Send_1.out", "proxy_1.in"), True),
+        (("proxy_1.out", "Keep_1.in"), False),
+    ]
+    target.outputs["extra"].dispatch([np.array([5.0])])
+    np.testing.assert_array_equal(proxy.outputs["extra"].current_values[0], np.array([5.0]))
+
+
+def test_the_proxies_of_a_graph_open_in_the_order_of_its_nodes():
+    flow = BaseNodeFlow()
+    opened: list[str] = []
+    for name, held in (("first", 5.0), ("second", 6.0)):
+        target = _ported_graph(name, ["in"], ["out"])
+        target.inputs["in"].subscribe(1, lambda values, name=name: opened.append(name))
+        flow.add_graph(target)
+        target.outputs["out"].dispatch([np.array([held])])
+    main = BaseNodeGraph("main", {})
+    main.set_parent_flow(flow)
+    send = SendNode("Send_1")
+    main.add_node(send)
+    keeps: dict[str, KeepNode] = {}
+    for name in ("second", "first"):  # the nodes' order: the proxy of "second" first
+        proxy = GraphProxyNode(f"to_{name}")
+        main.add_node(proxy)
+        proxy.set_properties({"graph_name": name})
+        keeps[name] = KeepNode(f"Keep_{name}")
+        main.add_node(keeps[name])
+    send.send(1.0)
+    for name in ("first", "second"):  # the edges' order is the other one
+        main.connect_nodes("Send_1", "out", f"to_{name}", "in")
+        main.connect_nodes(f"to_{name}", "out", f"Keep_{name}", "in")
+
+    flow.add_graph(main)
+
+    assert opened == ["second", "first"]
+    # What each target held when main came arrives, once each
+    assert keeps["first"].kept == [5.0] and keeps["second"].kept == [6.0]
+
+
+def test_a_proxy_removed_while_its_graph_is_built_does_not_open():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    main, _, proxy, _ = build_main(flow)
+    proxy.inputs["in"].dispatch([np.array([1.0])])
+
+    main.remove_node("proxy_1")
+    flow.add_graph(main)
+
+    target.outputs["out"].dispatch([np.array([3.0])])
+    assert target_keep.kept == [] and proxy.outputs["out"].current_values is None
+
+
+def test_a_proxy_removed_from_a_running_graph_passes_nothing_any_more():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    main, send, proxy, keep = build_main(flow)
+    flow.add_graph(main)
+
+    main.remove_node("proxy_1")
+
+    assert list(main.get_edges()) == []
+    send.send(1.0)
+    proxy.inputs["in"].dispatch([np.array([2.0])])
+    target.outputs["out"].dispatch([np.array([3.0])])
+    assert target_keep.kept == [] and keep.kept == []
+    assert flow.find_referrers("target") == []
+
+
+# -- another target ---------------------------------------------------------------------------
+
+
+def test_another_target_keeps_the_ports_it_has_too_and_the_old_one_is_left():
+    flow = BaseNodeFlow()
+    target, target_keep = make_keeping_target()
+    flow.add_graph(target)
+    other, other_keep = make_keeping_target("other")
+    flow.add_graph(other)
+    main, send, proxy, keep = build_main(flow)
+    order: list[str] = []
+    other.inputs["in"].subscribe(1, lambda values: order.append("other"))
+    for name in ("A", "B"):  # two more edges from the proxy's source, after the proxy's
+        node = KeepNode(name)
+        main.add_node(node)
+        main.connect_nodes("Send_1", "out", name, "in")
+        node.inputs["in"].subscribe(1, lambda values, name=name: order.append(name))
+    flow.add_graph(main)
+    port = proxy.inputs["in"]
+    port.dispatch_flags = [True]
+
+    proxy.set_properties({"graph_name": "other"})
+
+    # The port both targets have is the port it was: its flags, and its edge
+    # in its place among the edges of its source
+    assert proxy.inputs["in"] is port and port.dispatch_flags == [True]
+    send.send(1.0)
+    assert order == ["other", "A", "B"]
+    # The old target is left: nothing passes to or from it, and its ports are not followed
+    assert target_keep.kept == [] and other_keep.kept == [1.0]
+    target.outputs["out"].dispatch([np.array([5.0])])
+    other.outputs["out"].dispatch([np.array([6.0])])
+    assert keep.kept == [6.0]
+    target.add_input_port(StaticTypeInputPort("more", [PortValueType(DataType.Float64)]))
+    assert _proxied_inputs(proxy) == {"in"}
+
+
+def test_another_target_drops_the_edges_that_waited_for_a_port_of_the_old_one():
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    flow.add_graph(_ported_graph("other", ["x"], ["y"]))
+    main, _, proxy, _ = build_main(flow)
+    flow.add_graph(main)
+    target.remove_input_port("in")
+    target.remove_output_port("out")
+    assert len(main.get_edges()) == 2  # they wait for the ports to come back
+
+    proxy.set_properties({"graph_name": "other"})
+
+    assert list(main.get_edges()) == []
+
+
+def test_a_port_with_other_types_is_made_anew_and_keeps_its_flags():
+    text = PortValueType(DataType.String)
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    other = BaseNodeGraph("other", {})
+    other.add_input_port(StaticTypeInputPort("in", [text]))
+    flow.add_graph(other)
+    main, _, proxy, _ = build_main(flow)
+    flow.add_graph(main)
+    proxy.inputs["in"].dispatch_flags = [True]
+
+    proxy.set_properties({"graph_name": "other"})
+
+    assert proxy.inputs["in"].value_type_list == [text]
+    assert proxy.inputs["in"].dispatch_flags == [True]
+    # The edge from a number does not fit the port: it is kept, and invalid
+    assert [(key, edge.valid) for key, edge in main._edges.items()] == [
+        (("Send_1.out", "proxy_1.in"), False)
+    ]
+
+
+# -- the target's ports while the proxy's graph runs ----------------------------------------
+
+
+def test_the_proxys_ports_keep_their_dispatch_flags_while_the_target_lacks_them():
+    f64 = PortValueType(DataType.Float64)
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    main, _, proxy, _ = build_main(flow)
+    # As a loader keeps what a definition stores for a port the target does not have (yet)
+    main.keep_input_dispatch_flags("proxy_1", "more", [True])
+    flow.add_graph(main)
+    proxy.inputs["in"].dispatch_flags = [True]
+
+    target.remove_input_port("in")
+    target.add_input_port(StaticTypeInputPort("in", [f64]))
+    target.add_input_port(StaticTypeInputPort("more", [f64]))
+
+    assert proxy.inputs["in"].dispatch_flags == [True]  # the port that came back
+    assert proxy.inputs["more"].dispatch_flags == [True]  # the port that came at last
+
+
+def test_a_port_of_the_target_that_comes_back_with_other_types_is_followed():
+    text = PortValueType(DataType.String)
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    main, _, proxy, _ = build_main(flow)
+    flow.add_graph(main)
+
+    target.remove_input_port("in")
+    target.add_input_port(StaticTypeInputPort("in", [text]))
+
+    assert proxy.inputs["in"].value_type_list == [text]
+    assert [edge.valid for edge in main._edges.values()] == [False, True]
+
+
+def test_a_port_that_comes_commits_what_it_passed_into_the_proxys_graph():
+    flow = BaseNodeFlow()
+    target, _ = make_keeping_target()
+    flow.add_graph(target)
+    main, _, _, keep = build_main(flow, graph_cls=_FlushCountingGraph)
+    flow.add_graph(main)
+    target.remove_output_port("out")
+    held = StaticTypeOutputPort("out", [PortValueType(DataType.Float64)])
+    held.dispatch([np.array([9.0])])
+    flushed = main.flush_count
+
+    target.add_output_port(held)
+
+    assert keep.kept == [9.0]
+    assert main.flush_count == flushed + 1
+
+
+# -- another target: what is kept of the ports the proxy lost -------------------------------
+
+
+def test_another_target_with_a_port_the_proxy_lost_gives_its_edges_and_flags_back():
+    f64 = PortValueType(DataType.Float64)
+    flow = BaseNodeFlow()
+    first = _ported_graph("first", ["a", "b"], [])
+    flow.add_graph(first)
+    flow.add_graph(_ported_graph("second", ["a"], []))
+    main = BaseNodeGraph("main", {})
+    main.set_parent_flow(flow)
+    send, proxy = SendNode("Send_1"), GraphProxyNode("proxy_1")
+    main.add_node(send)
+    main.add_node(proxy)
+    proxy.set_properties({"graph_name": "first"})
+    main.connect_nodes("Send_1", "out", "proxy_1", "a")
+    flow.add_graph(main)
+    proxy.inputs["a"].dispatch_flags = [True]
+    first.remove_input_port("a")  # the target loses the port: the edge and the flags wait
+
+    proxy.set_properties({"graph_name": "second"})
+
+    assert [(key, edge.valid) for key, edge in main._edges.items()] == [(("Send_1.out", "proxy_1.a"), True)]
+    assert proxy.inputs["a"].dispatch_flags == [True]
+    assert main.read_kept_input_dispatch_flags("proxy_1") is None
+
+
+def test_another_target_without_a_port_drops_its_edges_and_flags_for_good():
+    f64 = PortValueType(DataType.Float64)
+    flow = BaseNodeFlow()
+    first = _ported_graph("first", ["a"], [])
+    flow.add_graph(first)
+    second = _ported_graph("second", [], [])
+    flow.add_graph(second)
+    main = BaseNodeGraph("main", {})
+    main.set_parent_flow(flow)
+    main.add_node(SendNode("Send_1"))
+    proxy = GraphProxyNode("proxy_1")
+    main.add_node(proxy)
+    proxy.set_properties({"graph_name": "first"})
+    main.connect_nodes("Send_1", "out", "proxy_1", "a")
+    flow.add_graph(main)
+    proxy.inputs["a"].dispatch_flags = [True]
+
+    proxy.set_properties({"graph_name": "second"})
+    second.add_input_port(StaticTypeInputPort("a", [f64]))
+
+    assert list(main.get_edges()) == []
+    assert proxy.inputs["a"].dispatch_flags == [False]  # nothing was kept for it
+    assert main.read_kept_input_dispatch_flags("proxy_1") is None
+
+
+def test_another_target_keeps_an_edge_into_a_value_beyond_a_port_both_have():
+    f64 = PortValueType(DataType.Float64)
+    flow = BaseNodeFlow()
+    flow.add_graph(_ported_graph("first", ["x"], []))
+    flow.add_graph(_ported_graph("second", ["x"], []))
+    main = BaseNodeGraph("main", {})
+    main.set_parent_flow(flow)
+    main.add_node(SendNode("Send_1"))
+    proxy = GraphProxyNode("proxy_1")
+    main.add_node(proxy)
+    proxy.set_properties({"graph_name": "first"})
+    main.add_invalid_edge("Send_1.out", "proxy_1.x.5")  # as a loader keeps it
+    flow.add_graph(main)
+
+    proxy.set_properties({"graph_name": "second"})
+
+    assert list(main.get_edges()) == [("Send_1.out", "proxy_1.x.5")]
+    main.remove_node("proxy_1")
+    assert list(main.get_edges()) == []
+
+
+def test_another_target_drops_an_edge_from_the_proxy_to_itself_at_ports_it_lost():
+    flow = BaseNodeFlow()
+    first = _ported_graph("first", ["i"], ["o"])
+    flow.add_graph(first)
+    flow.add_graph(_ported_graph("second", [], []))
     main = BaseNodeGraph("main", {})
     main.set_parent_flow(flow)
     proxy = GraphProxyNode("proxy_1")
     main.add_node(proxy)
-    proxy.set_properties({"graph_name": target_name})
-    main.add_node(DoubleNode("Double_1"))
-    value_types = [PortValueType(DataType.Float64)]
-    main.add_input_port(StaticTypeInputPort("in", value_types))
-    main.add_output_port(StaticTypeOutputPort("out", value_types))
-    for connect, args, edge in (
-        (main.connect_input_to_node, ("in", "proxy_1", "in"), (".in", "proxy_1.in")),
-        (main.connect_nodes, ("proxy_1", "out", "Double_1", "value"), ("proxy_1.out", "Double_1.value")),
-    ):
-        try:
-            connect(*args)
-        except (KeyError, ValueError):
-            main.add_invalid_edge(*edge)
-    main.connect_node_to_output("Double_1", "result", "out")
+    proxy.set_properties({"graph_name": "first"})
+    main.connect_nodes("proxy_1", "o", "proxy_1", "i")
     flow.add_graph(main)
-    received: list[float] = []
-    main.outputs["out"].subscribe(1, lambda values: received.append(float(values[0][0])))
-    return main, proxy, received
+    first.remove_input_port("i")
+    first.remove_output_port("o")  # both ends wait
 
+    proxy.set_properties({"graph_name": "second"})
 
-def test_flow_tells_when_graphs_are_added_and_removed():
-    flow = BaseNodeFlow()
-    seen: list[tuple[str, bool, bool]] = []
-    graph = make_target_graph("target")
-    node = graph.nodes["Double_1"]
-    flow.subscribe_graphs_changed(1, lambda name, added: seen.append((name, added is not None, node.is_active)))
-    node._do_activate()
+    assert list(main.get_edges()) == []
 
-    flow.add_graph(graph)
-    flow.remove_graph("target")
-    flow.unsubscribe_graphs_changed(1)
-    flow.add_graph(make_target_graph("target"))
-
-    # The removal is told while the graph's nodes are still active
-    assert seen == [("target", True, True), ("target", False, True)]
-
-
-def test_proxy_keeps_its_wiring_while_the_target_is_away():
-    flow = BaseNodeFlow()
-    flow.add_graph(make_target_graph("target"))
-    main, proxy, received = _main_with_proxy(flow)
-    main.inputs["in"].dispatch([np.array([1.0])])
-    assert received == [4.0]  # doubled by the target, then by main
-
-    old = flow.remove_graph("target")
-    assert _proxied_inputs(proxy) == {"in"} and set(proxy.outputs) == {"out"}
-    assert all(edge.valid for edge in main._edges.values()) and len(main._edges) == 3
-    main.inputs["in"].dispatch([np.array([5.0])])  # dropped: nobody is there
-    old.inputs["in"].dispatch([np.array([5.0])])  # the removed graph no longer reaches the proxy
-    assert received == [4.0]
-
-    flow.add_graph(make_target_graph("target"))  # another graph object under the same name
-    main.inputs["in"].dispatch([np.array([2.0])])
-    assert received == [4.0, 8.0]
-
-
-def test_proxy_drops_only_the_ports_a_new_target_does_not_have():
-    flow = BaseNodeFlow()
-    flow.add_graph(make_target_graph("target"))
-    main, proxy, received = _main_with_proxy(flow)
-
-    flow.remove_graph("target")
-    flow.add_graph(_ported_graph("target", ["in", "extra"], ["other"]))
-
-    assert _proxied_inputs(proxy) == {"in", "extra"} and set(proxy.outputs) == {"other"}
-    edges = main._edges
-    assert (".in", "proxy_1.in") in edges and ("proxy_1.out", "Double_1.value") not in edges
-
-
-def test_proxy_binds_a_target_that_is_added_after_it_and_makes_the_waiting_edges():
-    flow = BaseNodeFlow()
-    main, proxy, received = _main_with_proxy(flow)  # no target yet: the proxy has no ports
-    assert _proxied_inputs(proxy) == set()
-    assert [edge.valid for edge in main._edges.values()].count(False) == 2
-
-    flow.add_graph(make_target_graph("target"))
-
-    assert all(edge.valid for edge in main._edges.values())
-    main.inputs["in"].dispatch([np.array([3.0])])
-    assert received == [12.0]
-
-
-def test_a_finalized_proxy_no_longer_hears_the_flow():
-    flow = BaseNodeFlow()
-    main, proxy, _ = _main_with_proxy(flow)
-    flow.remove_graph("main")  # finalizes the proxy
-
-    flow.add_graph(make_target_graph("target"))
-
-    assert _proxied_inputs(proxy) == set()
