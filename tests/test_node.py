@@ -252,6 +252,32 @@ def test_replace_output_port_to_graph_output():
     assert edges[0].valid is True
 
 
+def test_replacing_an_output_does_not_make_edges_whose_key_names_no_port_or_value():
+    """Kept as a loader keeps them: into a port that is not there, a value
+    beyond the port's, a value written as no value is ("01" is not 1), and a
+    value of an output of the graph (which is fed as a whole)."""
+    f32 = PortValueType(DataType.Float32)
+    graph = BaseNodeGraph("g", {})
+    src = SourceNode("src", f32)
+    snk = SinkNode("snk", [f32, f32])
+    graph.add_node(src)
+    graph.add_node(snk)
+    graph.add_output_port(StaticTypeOutputPort("o", [f32]))
+    targets = ("snk.gone", "snk.in.5", "snk.in.01", ".o.0")
+    for target in targets:
+        graph.add_invalid_edge("src.out", target)
+
+    new_out = StaticTypeOutputPort("out", [f32])
+    replace_node_output_port(src, src._output, new_out)
+    src._output = new_out
+    reached_o: list = []
+    graph.outputs["o"].subscribe(1, reached_o.append)
+    src.send(np.array([1.0], dtype=np.float32))
+
+    assert snk._input.values_store == [None, None] and reached_o == []
+    assert list(graph.get_edges()) == [("src.out", target) for target in targets]
+
+
 # --- replace_node_input_port tests ---
 
 
@@ -567,12 +593,12 @@ def test_a_port_that_goes_and_comes_takes_back_its_flags_and_its_edges():
     remove_node_input_port(snk, "in")
     assert "in" not in snk.inputs
     assert [edge.valid for edge in graph._edges.values()] == [False]
-    assert graph.read_missing_input_flags("snk") == {"in": [True, False]}
+    assert graph.missing_input_flags.get("snk") == {"in": [True, False]}
     back = StaticTypeInputPort("in", [f32, f32])
     add_node_input_port(snk, back)
 
     assert back.dispatch_flags == [True, False]
-    assert graph.read_missing_input_flags("snk") is None
+    assert graph.missing_input_flags.get("snk") is None
     assert [edge.valid for edge in graph._edges.values()] == [True]
     assert float(back.values_store[0][0]) == 4.0
     assert persist.edge_writes == 0
@@ -586,12 +612,12 @@ def test_a_port_takes_the_flags_a_loader_kept_for_it_when_it_has_as_many_values(
     graph.keep_missing_input_flags("snk", "more", [True, False])  # stored for a port the node does not have
     graph.keep_missing_input_flags("snk", "off", [False])  # all off: not kept, as not stored
 
-    assert graph.read_missing_input_flags("snk") == {"more": [True, False]}
+    assert graph.missing_input_flags.get("snk") == {"more": [True, False]}
     add_node_input_port(snk, StaticTypeInputPort("off", [f32]))
     other_count = StaticTypeInputPort("more", [f32])
     add_node_input_port(snk, other_count)
     assert other_count.dispatch_flags == [False]  # another number of values: not taken, and gone
-    assert graph.read_missing_input_flags("snk") is None
+    assert graph.missing_input_flags.get("snk") is None
 
     graph.keep_missing_input_flags("snk", "late", [False, True])
     remove_node_input_port(snk, "more")
@@ -756,13 +782,14 @@ def test_removing_the_ports_of_the_graph_and_of_a_node_removes_their_edges_valid
     graph.add_invalid_edge("src.gone", ".o")
     graph.connect_nodes("src", "out", "snk", "in.0")
     graph.add_invalid_edge("src.out", "snk.in.5")
+    graph.add_invalid_edge("src.out", "snk.gone")
     persist = _EdgeWritesPersist()
     graph.set_persist(persist)
 
     graph.remove_input_port("i")
     graph.remove_output_port("o")
     graph.remove_output_port("o")  # not there: nothing happens
-    assert list(graph.get_edges()) == [("src.out", "snk.in.0"), ("src.out", "snk.in.5")]
+    assert list(graph.get_edges()) == [("src.out", "snk.in.0"), ("src.out", "snk.in.5"), ("src.out", "snk.gone")]
 
     graph.disconnect_all_from_node_output("src", "out")
     graph.disconnect_all_from_node_output("src", "out")  # nothing left: nothing written
@@ -1001,7 +1028,7 @@ def test_a_node_that_takes_its_port_away_takes_the_ports_edges_and_kept_flags():
     graph.disconnect_all_from_node_input("snk", "other")  # a port the node does not have
 
     assert list(graph.get_edges()) == []
-    assert graph.read_missing_input_flags("snk") is None
+    assert graph.missing_input_flags.get("snk") is None
 
 
 def test_a_value_number_is_written_as_a_number_is():
@@ -1050,7 +1077,7 @@ def test_a_new_node_under_the_name_of_a_removed_one_takes_nothing_kept_for_it():
     add_node_input_port(again, more)
 
     assert more.dispatch_flags == [False] and list(graph.get_edges()) == []
-    assert graph.read_missing_input_flags("snk") is None
+    assert graph.missing_input_flags.get("snk") is None
 
 
 def test_keys_that_name_no_value_of_a_port_that_came_back_go_with_the_node():

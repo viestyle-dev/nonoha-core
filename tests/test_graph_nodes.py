@@ -576,7 +576,8 @@ def test_building_a_graph_with_a_proxy_reaches_no_other_graph():
 @pytest.mark.parametrize(
     "edges, kept_in_main",
     [
-        # The edge into the proxy first: when the output opens, the target holds no newer output
+        # Whatever the order of the edges: the target (which keeps, not answers)
+        # holds no newer output when the output opens
         (("Send_1.out > proxy_1.in", "proxy_1.out > Keep_1.in"), [6.0]),
         (("proxy_1.out > Keep_1.in", "Send_1.out > proxy_1.in"), [6.0]),
     ],
@@ -594,15 +595,13 @@ def test_entering_the_flow_passes_the_latest_values_once(edges, kept_in_main):
     assert keep.kept == kept_in_main
 
 
-def test_the_proxys_ports_open_in_the_order_of_the_graphs_edges():
-    """As if the proxy's edges were made when the graph enters the flow: what an
-    opened port sets off passes only the ports opened before it."""
-    for edges, kept_in_main in (
-        # The input first: the target answers (doubles) while the output is still closed,
-        # and the output then passes that answer on, once
-        (("Send_1.out > proxy_1.in", "proxy_1.out > Keep_1.in"), [2.0]),
-        # The output first: it passes what the target held, then the answer as it comes
-        (("proxy_1.out > Keep_1.in", "Send_1.out > proxy_1.in"), [6.0, 2.0]),
+def test_the_proxys_inputs_open_before_its_outputs():
+    """Whatever the order of the graph's edges: the target answers (doubles)
+    the input while the output is still closed, and the output then passes
+    that answer on, once (not what the target held before it)."""
+    for edges in (
+        ("Send_1.out > proxy_1.in", "proxy_1.out > Keep_1.in"),
+        ("proxy_1.out > Keep_1.in", "Send_1.out > proxy_1.in"),
     ):
         flow = BaseNodeFlow()
         target = make_target_graph("target")  # in > doubled > out
@@ -612,7 +611,7 @@ def test_the_proxys_ports_open_in_the_order_of_the_graphs_edges():
 
         flow.add_graph(main)
 
-        assert keep.kept == kept_in_main
+        assert keep.kept == [2.0]
 
 
 def test_values_pass_at_once_while_the_graph_is_in_the_flow():
@@ -1107,7 +1106,7 @@ def test_another_target_with_a_port_the_proxy_lost_gives_its_edges_and_flags_bac
 
     assert [(key, edge.valid) for key, edge in main._edges.items()] == [(("Send_1.out", "proxy_1.a"), True)]
     assert proxy.inputs["a"].dispatch_flags == [True]
-    assert main.read_missing_input_flags("proxy_1") is None
+    assert main.missing_input_flags.get("proxy_1") is None
 
 
 def test_another_target_without_a_port_drops_its_edges_and_flags_for_good():
@@ -1132,7 +1131,7 @@ def test_another_target_without_a_port_drops_its_edges_and_flags_for_good():
 
     assert list(main.get_edges()) == []
     assert proxy.inputs["a"].dispatch_flags == [False]  # nothing was kept for it
-    assert main.read_missing_input_flags("proxy_1") is None
+    assert main.missing_input_flags.get("proxy_1") is None
 
 
 def test_another_target_keeps_an_edge_into_a_value_beyond_a_port_both_have():

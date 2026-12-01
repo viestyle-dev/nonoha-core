@@ -40,12 +40,12 @@ class GraphProxyNode(BaseNode, GraphReferrer):
     The connection is open while the node's graph is one of the flow's
     graphs, and closed while that graph is built (a definition is also built
     only to see whether it builds, beside the graph that runs: building
-    reaches no other graph). Opening it is like making the node's edges at
-    that moment, in the order of the graph's edges: each port passes the
-    latest value of its source once (an output: what the target's output
-    holds; an input: the latest value it received), and from then on values
-    pass at once, as along an edge inside a graph. While it is closed an
-    input only keeps the latest value it receives.
+    reaches no other graph). Opening it passes the latest values once, the
+    inputs first and then the outputs, each in the target's order (an input:
+    the latest value it received; an output: what the target's output holds,
+    its answer to those inputs), and from then on values pass at once, as
+    along an edge inside a graph. While it is closed an input only keeps the
+    latest value it receives.
 
     The target is named by ``graph_name`` and looked up in the flow
     (``BaseNodeFlow.require_referenced_graph``): when the name is applied,
@@ -124,11 +124,22 @@ class GraphProxyNode(BaseNode, GraphReferrer):
                 self._graph = graph
                 self._graph_name = graph_name
                 self.properties["graph_name"] = graph_name
-                self._follow_ports()
                 parent_graph = self.parent_graph
                 if parent_graph is not None:
-                    # A change of this graph: the wiring of the ports the new
-                    # target does not have is not kept
+                    # A change of this node's own setting: the wiring of the
+                    # ports the new target does not have is not kept (neither
+                    # that of ports lost before). (Closed: no input passes on)
+                    graph_inputs = graph.inputs if graph is not None else {}
+                    for name in self._proxied_input_names():
+                        if name not in graph_inputs:
+                            parent_graph.disconnect_all_from_node_input(self.name, name)
+                            del self.inputs[name]
+                    graph_outputs = graph.outputs if graph is not None else {}
+                    for name in [name for name in self.outputs if name not in graph_outputs]:
+                        parent_graph.disconnect_all_from_node_output(self.name, name)
+                        del self.outputs[name]
+                self._follow_ports()
+                if parent_graph is not None:
                     parent_graph.disconnect_all_from_missing_node_ports(self.name)
                     if parent_graph.is_in_flow:
                         self._open()
@@ -230,15 +241,14 @@ class GraphProxyNode(BaseNode, GraphReferrer):
     def _open(self):
         """Let values pass between the two graphs, from the latest values on.
 
-        Port by port in the order of the graph's edges, as if the node's
-        edges were made now: a port that is opened passes on its source's
-        latest value, and what that sets off finds the ports opened so far.
-        As a whole or not at all: when a value that is passed on raises, the
+        The inputs first, then the outputs, each in the target's order: an
+        input passes on the latest value it received, and an output then
+        passes what the target holds (its answer to those inputs) once. As a
+        whole or not at all: when a value that is passed on raises, the
         connection is closed again and the error is raised.
         """
         graph = self._graph
-        parent_graph = self.parent_graph
-        if self._is_open or graph is None or parent_graph is None:
+        if self._is_open or graph is None or self.parent_graph is None:
             return
 
         self._is_open = True
@@ -247,37 +257,16 @@ class GraphProxyNode(BaseNode, GraphReferrer):
             graph.subscribe_port_added(id(self), self._on_graph_port_added)
             graph.subscribe_port_removed(id(self), self._on_graph_port_removed)
 
-            # This node's ports in the order of the graph's edges, gathered
-            # first (what a passed value sets off may change the edges)
-            own = f"{self.name}."
-            start = len(own)
-            outputs_in_order: list[str] = []
-            inputs_in_order: list[str] = []
-            ends: list[tuple[bool, str]] = []  # (an output, the name)
-            for source_key, target_key in parent_graph.get_edges():
-                if source_key.startswith(own):
-                    name = source_key[start:]
-                    if name not in outputs_in_order:
-                        outputs_in_order.append(name)
-                        ends.append((True, name))
-                if target_key.startswith(own):
-                    name = target_key[start:].split(".", 1)[0]
-                    if name not in inputs_in_order:
-                        inputs_in_order.append(name)
-                        ends.append((False, name))
-            for is_output, name in ends:
-                if is_output:
-                    if name in graph.outputs:
-                        self._open_output(name)
-                elif name in graph.inputs:
-                    self._open_input(name)
-            # The ports without an edge (an edge made later finds them open)
-            for name in graph.outputs:
-                if name not in outputs_in_order:
-                    self._open_output(name)
-            for name in graph.inputs:
-                if name not in inputs_in_order:
-                    self._open_input(name)
+            # (The names first: what a passed value sets off may change the
+            # target's ports, or give this node another target or close it)
+            for name in tuple(graph.inputs):
+                if self._graph is not graph or not self._is_open:
+                    return
+                self._open_input(name)
+            for name in tuple(graph.outputs):
+                if self._graph is not graph or not self._is_open:
+                    return
+                self._open_output(name)
         except Exception:
             self._close()
             raise

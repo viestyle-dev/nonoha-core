@@ -265,10 +265,10 @@ graph is built and **open** while that graph is one of the flow's graphs
 (`BaseNodeGraph.subscribe_graph_added`).
 
 - Closed: an input keeps the latest value it receives, nothing passes.
-- Opening is like making the proxy's edges at that moment, in the order of
-  the graph's edges: each port passes the latest value of its source once
-  (an output: what the target's output holds; an input: the latest value it
-  received). The proxies of one graph open in the order of its nodes. It
+- Opening passes the latest values once, the inputs first and then the
+  outputs, each in the target's order (an input: the latest value it
+  received; an output: what the target's output holds, its answer to those
+  inputs). The proxies of one graph open in the order of its nodes. It
   opens as a whole or not at all: when a value that is passed on raises, it
   is closed again.
 - Open: values pass at once, as along an edge inside a graph.
@@ -298,7 +298,7 @@ that comes takes the dispatch flags kept for it (when it has as many values)
 and makes the invalid edges at it deliver again. A loader keeps the flags a
 definition stores for a port the node does not have with
 `keep_missing_input_flags`; who writes the node's definition reads them
-with `read_missing_input_flags`.
+from `missing_input_flags` (written only by the graph).
 
 ## Type System
 
