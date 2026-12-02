@@ -196,6 +196,23 @@ def test_a_graph_refers_through_the_nodes_it_has_now():
     assert flow.find_referrers("top") == []
 
 
+def test_a_graph_is_added_only_after_the_graphs_its_nodes_refer_to():
+    """Whatever kind of node refers: the flow looks every reference up as it adds a graph."""
+    flow = BaseNodeFlow()
+    user = BaseNodeGraph("user", {})
+    node = ReferNode("Refer_1", [])
+    user.add_node(node)
+    node.properties["to"] = "base"
+
+    with pytest.raises(ValueError, match="'base' is not in the flow"):
+        flow.add_graph(user)
+    assert flow.get_graph("user") is None and user.parent_flow is None
+
+    flow.add_graph(BaseNodeGraph("base", {}))
+    flow.add_graph(user)
+    assert flow.find_referrers("base") == ["user"]
+
+
 def test_require_referenced_graph_gives_the_graph_or_says_why_not():
     flow, _ = make_referring_flow()
 

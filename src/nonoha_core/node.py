@@ -1533,7 +1533,8 @@ class BaseNodeFlow(Generic[TGraph]):
     while the graphs it refers to run, and those are not exchanged under it.
 
     - A reference is looked up with ``require_referenced_graph``: the graph
-      is in the flow, and referring to it makes no cycle.
+      is in the flow, and referring to it makes no cycle. ``add_graph`` looks
+      up every reference of the graph it adds.
     - Who stops a graph asks ``find_referrers`` first: a graph others refer
       to is not taken away under them.
     - ``finalize`` ends a graph before the graphs it refers to.
@@ -1559,17 +1560,22 @@ class BaseNodeFlow(Generic[TGraph]):
     def add_graph(self, graph: TGraph) -> None:
         """Add a graph to this flow, keyed by ``graph.name``.
 
-        Sets the graph's ``parent_flow`` back-reference and tells the graph
-        (``notify_graph_added``: from here on it exchanges values with the
-        other graphs). Duplicate names raise ValueError.
+        Every graph the graph's nodes refer to is looked up first
+        (``require_referenced_graph``: in the flow, and no cycle), whatever
+        kind of node refers. Then sets the graph's ``parent_flow``
+        back-reference and tells the graph (``notify_graph_added``: from here
+        on it exchanges values with the other graphs). Duplicate names raise
+        ValueError.
 
-        When telling the graph raises (a reference of the graph does not
-        hold, a node fails on a value passed to it), the graph is not added
-        and the error is raised: it is the caller's again, as a graph that
-        was built and not added, to be finalized.
+        When a reference does not hold, or telling the graph raises (a node
+        fails on a value passed to it), the graph is not added and the error
+        is raised: it is the caller's again, as a graph that was built and
+        not added, to be finalized.
         """
         if graph.name in self._graphs:
             raise ValueError(f"Graph name already exists in flow: {graph.name}")
+        for name in graph.referenced_graph_names():
+            self.require_referenced_graph(graph.name, name)
         self._graphs[graph.name] = graph
         graph.set_parent_flow(self)
         try:

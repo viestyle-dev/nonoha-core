@@ -48,11 +48,11 @@ class GraphProxyNode(BaseNode, GraphReferrer):
     latest value it receives.
 
     The target is named by ``graph_name`` and looked up in the flow
-    (``BaseNodeFlow.require_referenced_graph``): when the name is applied,
-    and again when the node's graph is added to the flow. It must be in the
-    flow both times, and it stays there while this node's graph runs (a
-    graph is started after the graphs it refers to and stopped before them:
-    the flow's host keeps that order). A name whose graph is not there is an
+    (``BaseNodeFlow.require_referenced_graph``): by this node when the name
+    is applied, and by the flow when the node's graph is added to it. It
+    must be in the flow both times, and it stays there while this node's
+    graph runs (a graph is started after the graphs it refers to and stopped
+    before them: the flow's host keeps that order). A name whose graph is not there is an
     error and changes nothing. A name that arrives as a value on the
     ``@graph_name`` port is applied the same way while the graph runs; the
     host knows of that reference only from then on.
@@ -207,9 +207,8 @@ class GraphProxyNode(BaseNode, GraphReferrer):
             add_node_input_port(self, StaticTypeInputPort(name, graph_port.value_type_list))
             if self._is_open:
                 self._open_input(name)
-        if self._proxied_input_names() != list(graph_inputs):
-            for name in graph_inputs:
-                self.inputs[name] = self.inputs.pop(name)
+        for name in graph_inputs:
+            self.inputs[name] = self.inputs.pop(name)
 
         # Outputs: ports of this node (not the target's own), in the target's order
         for name in list(self.outputs):
@@ -226,16 +225,17 @@ class GraphProxyNode(BaseNode, GraphReferrer):
             add_node_output_port(self, StaticTypeOutputPort(name, graph_port.value_type_list))
             if self._is_open:
                 self._open_output(name)
-        if list(self.outputs) != list(graph_outputs):
-            for name in graph_outputs:
-                self.outputs[name] = self.outputs.pop(name)
+        for name in graph_outputs:
+            self.outputs[name] = self.outputs.pop(name)
 
     # -- the connection ---------------------------------------------------------------------
 
     def _on_parent_graph_added(self, parent_graph: BaseNodeGraph):
-        # The target as it is now: it was looked up when the name was applied,
-        # and its ports may have changed since
-        self._graph = self._require_target(self._graph_name)
+        # The target as it is now (the flow looked it up as it added the
+        # graph): its ports may have changed since the name was applied
+        flow = parent_graph.parent_flow
+        assert flow is not None  # (the flow is set before the graph is told)
+        self._graph = flow.get_graph(self._graph_name) if self._graph_name else None
         self._follow_ports()
         self._open()
 
@@ -306,21 +306,17 @@ class GraphProxyNode(BaseNode, GraphReferrer):
         if not self._is_open:
             return
         self._is_open = False
-        key = id(self)
-        prefix = self.PROPERTY_PORT_PREFIX  # (a property port is the node's own)
-        for name, port in self.inputs.items():
-            if not name.startswith(prefix):
-                port.unsubscribe(key)
+        for name in self._proxied_input_names():
+            self.inputs[name].unsubscribe(id(self))
         graph = self._graph
         if graph is not None:
-            sources = graph.outputs
             for name in self.outputs:
-                source = sources.get(name)
+                source = graph.outputs.get(name)
                 if source is not None:
-                    source.unsubscribe(key)
-            graph.unsubscribe_flush_outputs(key)
-            graph.unsubscribe_port_added(key)
-            graph.unsubscribe_port_removed(key)
+                    source.unsubscribe(id(self))
+            graph.unsubscribe_flush_outputs(id(self))
+            graph.unsubscribe_port_added(id(self))
+            graph.unsubscribe_port_removed(id(self))
 
     def _on_graph_port_added(self, port: StaticTypePort):
         self._follow_ports()

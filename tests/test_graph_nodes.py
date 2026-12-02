@@ -857,7 +857,7 @@ def test_a_graph_is_not_added_while_the_target_of_a_proxy_is_not_in_the_flow():
     main, _, _, keep = build_main(flow, sends=1.0)
     flow.remove_graph("target")  # it left after the name was applied
 
-    with pytest.raises(ValueError, match="proxy_1: Graph 'target' is not in the flow"):
+    with pytest.raises(ValueError, match="^Graph 'target' is not in the flow"):  # (the flow looks it up)
         flow.add_graph(main)
     assert flow.get_graph("main") is None
 

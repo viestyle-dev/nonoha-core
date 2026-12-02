@@ -248,8 +248,8 @@ to run, and those are not exchanged under it.**
 
 | Who | Does |
 | --- | --- |
-| A node that takes a reference | Looks the graph up with `flow.require_referenced_graph(referrer_name, name)`: ValueError when the graph is not in the flow, or when the reference would make a cycle. It does so when the name is applied and again when its graph is added to the flow |
-| `flow.add_graph(graph)` | Raises what a node raises there (a reference that does not hold, a node that fails on a value passed to it) and does not add the graph: it is the caller's again, to be finalized |
+| A node that takes a reference | Looks the graph up with `flow.require_referenced_graph(referrer_name, name)` when the name is applied: ValueError when the graph is not in the flow, or when the reference would make a cycle |
+| `flow.add_graph(graph)` | Looks up every reference of the graph first, whatever kind of node refers (`require_referenced_graph`). Raises what that raises, or what a node raises as it is told (one that fails on a value passed to it), and does not add the graph: it is the caller's again, to be finalized |
 | Who starts graphs | Starts a graph after the graphs it refers to |
 | Who stops or replaces a graph | Asks `flow.find_referrers(name)` first, and leaves a graph that others refer to as it is |
 | `flow.finalize()` | Ends a graph before the graphs it refers to |
