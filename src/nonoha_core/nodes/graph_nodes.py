@@ -90,10 +90,9 @@ class GraphProxyNode(BaseNode, GraphReferrer):
         },
     }
 
-    @classmethod
-    def find_referenced_graph_names(cls, properties):
-        graph_name = properties.get("graph_name")
-        return (graph_name,) if isinstance(graph_name, str) and graph_name else ()
+    def referenced_graph_names(self):
+        # (The name changes with the target, and only with it)
+        return (self._graph_name,) if self._graph_name else ()
 
     def __init__(self, name: str):
         super().__init__(name, "GraphProxy")
@@ -208,8 +207,9 @@ class GraphProxyNode(BaseNode, GraphReferrer):
             add_node_input_port(self, StaticTypeInputPort(name, graph_port.value_type_list))
             if self._is_open:
                 self._open_input(name)
-        for name in graph_inputs:
-            self.inputs[name] = self.inputs.pop(name)
+        if self._proxied_input_names() != list(graph_inputs):
+            for name in graph_inputs:
+                self.inputs[name] = self.inputs.pop(name)
 
         # Outputs: ports of this node (not the target's own), in the target's order
         for name in list(self.outputs):
@@ -226,8 +226,9 @@ class GraphProxyNode(BaseNode, GraphReferrer):
             add_node_output_port(self, StaticTypeOutputPort(name, graph_port.value_type_list))
             if self._is_open:
                 self._open_output(name)
-        for name in graph_outputs:
-            self.outputs[name] = self.outputs.pop(name)
+        if list(self.outputs) != list(graph_outputs):
+            for name in graph_outputs:
+                self.outputs[name] = self.outputs.pop(name)
 
     # -- the connection ---------------------------------------------------------------------
 
@@ -305,17 +306,21 @@ class GraphProxyNode(BaseNode, GraphReferrer):
         if not self._is_open:
             return
         self._is_open = False
-        for name in self._proxied_input_names():
-            self.inputs[name].unsubscribe(id(self))
+        key = id(self)
+        prefix = self.PROPERTY_PORT_PREFIX  # (a property port is the node's own)
+        for name, port in self.inputs.items():
+            if not name.startswith(prefix):
+                port.unsubscribe(key)
         graph = self._graph
         if graph is not None:
+            sources = graph.outputs
             for name in self.outputs:
-                source = graph.outputs.get(name)
+                source = sources.get(name)
                 if source is not None:
-                    source.unsubscribe(id(self))
-            graph.unsubscribe_flush_outputs(id(self))
-            graph.unsubscribe_port_added(id(self))
-            graph.unsubscribe_port_removed(id(self))
+                    source.unsubscribe(key)
+            graph.unsubscribe_flush_outputs(key)
+            graph.unsubscribe_port_added(key)
+            graph.unsubscribe_port_removed(key)
 
     def _on_graph_port_added(self, port: StaticTypePort):
         self._follow_ports()

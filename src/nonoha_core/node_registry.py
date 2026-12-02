@@ -47,9 +47,6 @@ class NodeDefinition:
     type_name: str
     factory: NodeFactory
     metadata: NodeMetadata
-    # The class of the nodes the factory makes: what a node type says before
-    # any of its nodes is made is asked of it (e.g. GraphReferrer)
-    node_class: type[BaseNode]
 
 
 class NodeRegistry:
@@ -60,15 +57,15 @@ class NodeRegistry:
         if type_name in self._node_definitions:
             raise ValueError(f"Node type {type_name} already registered")
 
-        node_class, metadata = self._extract_metadata(type_name, factory)
+        metadata = self._extract_metadata(type_name, factory)
         self._node_definitions[type_name] = NodeDefinition(
-            type_name, factory, metadata, node_class
+            type_name, factory, metadata
         )
 
     def _extract_metadata(
         self, type_name: str, factory: NodeFactory
-    ) -> tuple[type[BaseNode], NodeMetadata]:
-        """Extract the node class and metadata by creating a temporary instance (KNIME-style).
+    ) -> NodeMetadata:
+        """Extract metadata by creating a temporary instance (KNIME-style).
 
         __init__ must be side-effect-free. If it has side effects (e.g.,
         asyncio.get_running_loop()), this will raise RuntimeError, which
@@ -127,7 +124,7 @@ class NodeRegistry:
         )
 
         temp.finalize()
-        return node_class, metadata
+        return metadata
 
     def create_node(self, type_name: str, name: str) -> BaseNode:
         if type_name not in self._node_definitions:

@@ -143,9 +143,8 @@ class ReferNode(BaseNode, GraphReferrer):
         super().__init__(name, "Refer")
         self._order = order
 
-    @classmethod
-    def find_referenced_graph_names(cls, properties):
-        return tuple(name for name in str(properties["to"]).split(",") if name)
+    def referenced_graph_names(self):
+        return tuple(name for name in str(self.properties["to"]).split(",") if name)
 
     def finalize(self):
         self._order.append(self.parent_graph.name)
@@ -178,6 +177,23 @@ def test_find_referrers_names_the_graphs_that_refer_to_a_graph():
     assert flow.find_referrers("middle") == ["top"]
     assert flow.find_referrers("top") == []
     assert flow.find_referrers("unknown") == []
+
+
+def test_a_graph_refers_through_the_nodes_it_has_now():
+    """A node that refers is asked from when it is added until it is removed,
+    and answers what it refers to now."""
+    flow, ended = make_referring_flow()
+    alone = flow.get_graph("alone")
+    pointer = ReferNode("Refer_2", ended)
+    alone.add_node(pointer)
+    pointer.properties["to"] = "base"
+    assert flow.find_referrers("base") == ["alone", "middle", "side"]
+
+    pointer.properties["to"] = "top"
+    assert flow.find_referrers("base") == ["middle", "side"] and flow.find_referrers("top") == ["alone"]
+
+    alone.remove_node("Refer_2")
+    assert flow.find_referrers("top") == []
 
 
 def test_require_referenced_graph_gives_the_graph_or_says_why_not():

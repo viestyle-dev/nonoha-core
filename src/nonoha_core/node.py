@@ -373,6 +373,9 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
     def __init__(self, name: str, properties: dict[str, PropertyDataType]):
         super().__init__(name, "NodeGraph")
         self._nodes: dict[str, BaseNode] = {}
+        # {node_name} -> node: the nodes that refer to other graphs of the
+        # flow, in the nodes' order (who asks for references asks them only)
+        self._referrers: dict[str, "GraphReferrer"] = {}
 
         # ({node_name}).{port_name}(.{index})
         self._edges: dict[tuple[str, str], Edge] = {}
@@ -423,6 +426,15 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         """
         flow = self.parent_flow
         return flow is not None and flow.get_graph(self.name) is self
+
+    def referenced_graph_names(self) -> list[str]:
+        """The graphs this graph's nodes refer to now, each once, in the nodes' order."""
+        names: list[str] = []
+        for node in self._referrers.values():
+            for name in node.referenced_graph_names():
+                if name not in names:
+                    names.append(name)
+        return names
 
     def finalize(self):
         """Finalize every node (await ``wait_finalized`` for their ends).
@@ -664,6 +676,12 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             self._max_node_id = max(self._max_node_id, last_number)
 
         self._nodes[node_name] = node
+        node_class = type(node)
+        refers = _REFERRING_CLASSES.get(node_class)
+        if refers is None:
+            refers = _REFERRING_CLASSES[node_class] = issubclass(node_class, GraphReferrer)
+        if refers:
+            self._referrers[node_name] = node
         node.set_parent_graph(self)
 
         if self._persist is not None:
@@ -698,6 +716,7 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
 
         node._do_finalize()
         self._nodes.pop(name)
+        self._referrers.pop(name, None)
         if self._persist is not None:
             self._persist.remove_node(name)
 
@@ -1146,15 +1165,16 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
                 del self.missing_input_flags[node_name]
             if flags is not None and len(flags) == len(port.dispatch_flags):
                 port.dispatch_flags = flags
-        value_count = len(port.value_type_list)
         missing = self._missing_port_keys.get(node_name)
-        if missing is not None and missing.inputs:
-            # The keys at the port and at its values are not missing any more
-            # (a key that writes a value otherwise, as "in.01", names none)
-            whole_port = f"{node_name}.{port.name}"
-            missing.inputs.discard(whole_port)
-            for value_index in range(value_count):
-                missing.inputs.discard(f"{whole_port}.{value_index}")
+        if missing is None or not missing.inputs:
+            return  # (an edge at a port the node did not have is kept with its key)
+        # The keys at the port and at its values are not missing any more
+        # (a key that writes a value otherwise, as "in.01", names none)
+        value_count = len(port.value_type_list)
+        whole_port = f"{node_name}.{port.name}"
+        missing.inputs.discard(whole_port)
+        for value_index in range(value_count):
+            missing.inputs.discard(f"{whole_port}.{value_index}")
         self._reconnect_invalid_edges(
             self._find_edges_into_node_input(node_name, port.name, value_count)
         )
@@ -1162,10 +1182,11 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
     def restore_wiring_of_node_output(self, node_name: str, port: StaticTypeOutputPort):
         """A node's output port came (back): the invalid edges from it deliver
         again where they can. Called once the port is the node's."""
-        source_key = f"{node_name}.{port.name}"
         missing = self._missing_port_keys.get(node_name)
-        if missing is not None:
-            missing.outputs.discard(source_key)
+        if missing is None or not missing.outputs:
+            return  # (an edge from a port the node did not have is kept with its key)
+        source_key = f"{node_name}.{port.name}"
+        missing.outputs.discard(source_key)
         edge_keys = self._source_port_to_edges.get(source_key)
         if edge_keys:
             # (A copy: an edge made valid passes values on, and what that sets
@@ -1485,18 +1506,20 @@ class GraphReferrer(ABC):
     class takes its behavior from one base (BaseNode) and may implement
     interfaces like this one beside it: ``class X(BaseNode, GraphReferrer)``.
 
-    The flow asks the nodes that implement it, and no other node. The answer
-    comes from the properties alone, so that it is known for a definition
-    before any of its nodes is made (the order graphs are started in).
+    The flow asks the nodes that implement it, and no other node (a graph
+    knows them from when they are added). A node answers with what it refers
+    to now.
     """
 
-    @classmethod
     @abstractmethod
-    def find_referenced_graph_names(
-        cls, properties: dict[str, PropertyDataType]
-    ) -> tuple[str, ...]:
-        """Return the names of the graphs a node with these properties refers to."""
+    def referenced_graph_names(self) -> tuple[str, ...]:
+        """The names of the graphs this node refers to now."""
         pass
+
+
+# {node class} -> whether it is a GraphReferrer: asked once per class (an
+# ABC answers isinstance slowly, and every node a graph adds is asked)
+_REFERRING_CLASSES: dict[type, bool] = {}
 
 
 class BaseNodeFlow(Generic[TGraph]):
@@ -1572,7 +1595,7 @@ class BaseNodeFlow(Generic[TGraph]):
     def finalize(self) -> None:
         """Finalize every graph, a graph before the graphs it refers to."""
         references = {
-            name: self._find_referenced_graph_names(graph)
+            name: graph.referenced_graph_names()
             for name, graph in self._graphs.items()
         }
         remaining = dict(self._graphs)
@@ -1593,23 +1616,12 @@ class BaseNodeFlow(Generic[TGraph]):
 
     # -- references between the graphs --------------------------------------------------
 
-    @staticmethod
-    def _find_referenced_graph_names(graph: BaseNodeGraph) -> list[str]:
-        """The graphs a graph's nodes refer to, each once, in the nodes' order."""
-        names: list[str] = []
-        for node in graph.nodes.values():
-            if isinstance(node, GraphReferrer):
-                for name in node.find_referenced_graph_names(node.properties):
-                    if name not in names:
-                        names.append(name)
-        return names
-
     def find_referrers(self, name: str) -> list[str]:
         """The graphs of the flow that have a node referring to graph ``name``."""
         return [
             graph.name
             for graph in self._graphs.values()
-            if graph.name != name and name in self._find_referenced_graph_names(graph)
+            if graph.name != name and name in graph.referenced_graph_names()
         ]
 
     def require_referenced_graph(self, referrer_name: str, name: str) -> TGraph:
@@ -1623,7 +1635,10 @@ class BaseNodeFlow(Generic[TGraph]):
         """
         graph = self._graphs.get(name)
         if graph is None:
-            raise ValueError(f"Graph {name!r} is not in the flow")
+            raise ValueError(
+                f"Graph {name!r} is not in the flow: a graph refers only to "
+                "graphs in the flow, so it is added after them"
+            )
         if name == referrer_name:
             raise ValueError(f"Graph {name!r} cannot refer to itself")
         seen: set[str] = set()
@@ -1636,7 +1651,7 @@ class BaseNodeFlow(Generic[TGraph]):
             held = self._graphs.get(current)
             if held is None:
                 continue
-            referred = self._find_referenced_graph_names(held)
+            referred = held.referenced_graph_names()
             if referrer_name in referred:
                 raise ValueError(
                     f"Graph {referrer_name!r} cannot refer to {name!r}: "

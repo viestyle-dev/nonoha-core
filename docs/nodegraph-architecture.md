@@ -241,8 +241,9 @@ when the next one takes it, and the event loop was never blocked.
 
 A node may refer to another graph of the same flow by name (a
 `GraphProxyNode` to its target). Such a node class is also a `GraphReferrer`
-and says which graphs it refers to (`find_referenced_graph_names`); the flow
-asks no other node. The rule: **a graph runs only while the graphs it refers
+and answers which graphs it refers to now (`referenced_graph_names()`); the
+flow asks no other node (a graph knows them from when they are added). The
+rule: **a graph runs only while the graphs it refers
 to run, and those are not exchanged under it.**
 
 | Who | Does |
