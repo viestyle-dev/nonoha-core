@@ -5,13 +5,18 @@ import logging
 from ..node import (
     BaseNodeGraph,
     BaseNode,
+    GraphReferrer,
     NodeDoc,
-    replace_node_input_port,
+    add_node_input_port,
+    add_node_output_port,
+    remove_node_input_port,
+    remove_node_output_port,
     replace_node_output_port,
 )
 from ..port import (
     StaticTypeOutputPort,
     StaticTypeInputPort,
+    StaticTypePort,
     PortValue,
 )
 from ..data_type import (
@@ -24,13 +29,41 @@ from ..data_type import (
 logger = logging.getLogger(__name__)
 
 
-class GraphProxyNode(BaseNode):
-    """Proxy node that references and executes another graph in the same flow.
+class GraphProxyNode(BaseNode, GraphReferrer):
+    """Stands for another graph of the same flow (the target) inside this one.
 
-    The target graph is resolved by name through
-    ``self.parent_graph.parent_flow`` (see BaseNodeFlow), so the resolution
-    scope is the flow this node's graph belongs to. The target must already
-    be in the flow when ``graph_name`` is applied.
+    The node has the target's own ports as its ports and is the connection
+    between the two graphs: a value that reaches one of the node's inputs
+    goes into the target's input of that name, and what the target puts on
+    one of its outputs comes out of the node's output of that name.
+
+    The connection is open while the node's graph is one of the flow's
+    graphs, and closed while that graph is built (a definition is also built
+    only to see whether it builds, beside the graph that runs: building
+    reaches no other graph). Opening it passes the latest values once, the
+    inputs first and then the outputs, each in the target's order (an input:
+    the latest value it received; an output: what the target's output holds,
+    its answer to those inputs), and from then on values pass at once, as
+    along an edge inside a graph. While it is closed an input only keeps the
+    latest value it receives.
+
+    The target is named by ``graph_name`` and looked up in the flow
+    (``BaseNodeFlow.require_referenced_graph``): by this node when the name
+    is applied, and by the flow when the node's graph is added to it. It
+    must be in the flow both times, and it stays there while this node's
+    graph runs (a graph is started after the graphs it refers to and stopped
+    before them: the flow's host keeps that order). A name whose graph is not there is an
+    error and changes nothing. A name that arrives as a value on the
+    ``@graph_name`` port is applied the same way while the graph runs; the
+    host knows of that reference only from then on.
+
+    The node's ports follow the target's (the ports of a running graph can
+    be added and removed). An edge at a port the target no longer has stays
+    in this graph as an invalid edge, and delivers again when a port of that
+    name is back: what is done to the target never rewrites this graph.
+    Changing ``graph_name`` is a change of this graph: the ports the new
+    target has too stay as they are, and the edges at ports it does not have
+    go.
 
     Note on flush propagation: this node subscribes to the target graph's
     ``flush_outputs`` and re-flushes its parent graph, but firing those
@@ -57,13 +90,21 @@ class GraphProxyNode(BaseNode):
         },
     }
 
+    def referenced_graph_names(self):
+        # (The name changes with the target, and only with it)
+        return (self._graph_name,) if self._graph_name else ()
+
     def __init__(self, name: str):
         super().__init__(name, "GraphProxy")
 
-        graph_name: str = str(self.properties["graph_name"])
+        self._graph_name: str = str(self.properties["graph_name"])
+        self._graph: BaseNodeGraph | None = None  # the target: the ports are its ports
+        self._is_open = False  # values pass between the two graphs
 
-        self._graph: BaseNodeGraph | None = None
-        self._graph_name = graph_name
+    def set_parent_graph(self, parent_graph: BaseNodeGraph):
+        self.parent_graph = parent_graph
+
+        parent_graph.subscribe_graph_added(id(self), self._on_parent_graph_added)
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         if "graph_name" in properties:
@@ -71,215 +112,227 @@ class GraphProxyNode(BaseNode):
             if not isinstance(graph_name, str):
                 raise ValueError("graph_name must be a string")
 
-            # Always rebind when graph_name is specified (allows refresh even with same name)
-            flow = self.parent_graph.parent_flow if self.parent_graph else None
-            graph = flow.get_graph(graph_name) if flow is not None else None
-            if graph is None:
-                logger.warning(
-                    f"{self.name}: Graph not found: {graph_name!r}"
-                    f" (flow attached: {flow is not None})"
-                )
+            # Look up first: a name that cannot be referred to changes nothing
+            graph = self._require_target(graph_name)
 
-            self._bind_graph(graph)
-            self._graph_name = graph_name
-            self.properties["graph_name"] = graph_name
+            # The same target applied again changes nothing: the ports follow
+            # it already. Another one: the name and the target change together,
+            # before the ports are made (which may pass values on)
+            if graph is not self._graph:
+                self._close()
+                self._graph = graph
+                self._graph_name = graph_name
+                self.properties["graph_name"] = graph_name
+                parent_graph = self.parent_graph
+                if parent_graph is not None:
+                    # A change of this node's own setting: the wiring of the
+                    # ports the new target does not have is not kept (neither
+                    # that of ports lost before). (Closed: no input passes on)
+                    graph_inputs = graph.inputs if graph is not None else {}
+                    for name in self._proxied_input_names():
+                        if name not in graph_inputs:
+                            parent_graph.disconnect_all_from_node_input(self.name, name)
+                            del self.inputs[name]
+                    graph_outputs = graph.outputs if graph is not None else {}
+                    for name in [name for name in self.outputs if name not in graph_outputs]:
+                        parent_graph.disconnect_all_from_node_output(self.name, name)
+                        del self.outputs[name]
+                self._follow_ports()
+                if parent_graph is not None:
+                    parent_graph.disconnect_all_from_missing_node_ports(self.name)
+                    if parent_graph.is_in_flow:
+                        self._open()
 
         if self.parent_graph is not None:
             self.parent_graph.notify_node_updated(self)
 
-    def _bind_graph(self, graph: BaseNodeGraph | None):
-        # Unsubscribe from previous graph
-        if self._graph is not None:
-            self._graph.unsubscribe_flush_outputs(id(self))
+    def finalize(self):
+        """Close the connection. (Also runs for a node that was never activated.)"""
+        self._close()
+        if self.parent_graph is not None:
+            self.parent_graph.unsubscribe_graph_added(id(self))
 
-        if graph is None:
-            # Clear all ports
-            self._clear_all_ports()
-            self._graph = None
-            return
+    # -- the target ---------------------------------------------------------------------
 
-        # Differential sync for inputs
-        self._sync_inputs(graph)
-
-        # Differential sync for outputs (clone, not share)
-        self._sync_outputs(graph)
-
-        # Subscribe to new graph
-        graph.subscribe_flush_outputs(id(self), self._on_graph_flush_outputs)
-
-        # * When this node receives input, flush the target graph
-        # * When the target graph flushes, flush this node's parent graph
-        self._graph = graph
+    def _require_target(self, graph_name: str) -> BaseNodeGraph | None:
+        """The graph ``graph_name`` stands for (None: no name). ValueError,
+        saying why, when this node's graph cannot refer to it."""
+        if not graph_name:
+            return None
+        parent_graph = self.parent_graph
+        flow = parent_graph.parent_flow if parent_graph is not None else None
+        if parent_graph is None or flow is None:
+            raise ValueError(f"{self.name}: no flow to look graph {graph_name!r} up in")
+        try:
+            return flow.require_referenced_graph(parent_graph.name, graph_name)
+        except ValueError as e:
+            raise ValueError(f"{self.name}: {e}") from None
 
     def _proxied_input_names(self) -> list[str]:
         """The inputs that mirror the target graph's (the node's own property ports are not)."""
         return [name for name in self.inputs if not name.startswith(self.PROPERTY_PORT_PREFIX)]
 
-    def _clear_all_ports(self):
-        """Clear all dynamic ports with proper disconnection."""
-        # Unsubscribe from graph outputs
-        if self._graph is not None:
-            for name in self.outputs.keys():
-                if name in self._graph.outputs:
-                    self._graph.outputs[name].unsubscribe(id(self))
+    def _follow_ports(self):
+        """Make the node's ports the target's ports: names, types and order
+        (without a target: no ports).
 
-        proxied = self._proxied_input_names()
-        if self.parent_graph is not None:
-            for name in proxied:
-                self.parent_graph.disconnect_all_from_node_input(self.name, name)
-            for port in self.outputs.values():
-                self.parent_graph.disconnect_all_from_node_output(self.name, port.name)
+        A port that is as the target's stays as it is, with its edges, its
+        dispatch flags and its latest value. A port that goes leaves its edges
+        as invalid edges and its dispatch flags with the graph; a port that
+        comes takes them back (``remove_node_*_port``, ``add_node_*_port``).
+        A port whose types changed goes and comes: its flags stay when the
+        number of values is the same. While the connection is open, a port
+        that comes is opened.
 
-        for name in proxied:
-            self.inputs.pop(name).unsubscribe(id(self))
-
-        self.outputs = {}
-
-    def _sync_inputs(self, graph: BaseNodeGraph):
-        """Sync input ports with differential update, preserving compatible edges.
-
-        The mirrored ports end up in the target graph's order, after the
-        node's own property ports. Every step goes through the ports in a
-        list's order, never a set's (that order changes with every run), so
-        what a client is shown and the order values are passed on in are the
-        same on every run, whatever was bound before.
+        Every step goes through the ports in a list's order, never a set's
+        (that order changes with every run), so what a client is shown and
+        the order values are passed on in are the same on every run.
         """
-        target_inputs = {n: p.value_type_list for n, p in graph.inputs.items()}
-        current_names = self._proxied_input_names()
-        kept = {name for name in current_names if name in target_inputs}
+        graph = self._graph
+        graph_inputs = graph.inputs if graph is not None else {}
+        graph_outputs = graph.outputs if graph is not None else {}
 
-        # Remove ports that no longer exist
-        for name in current_names:
-            if name in kept:
+        # Inputs: the mirrored ports end up in the target's order, after the
+        # node's own property ports
+        for name in self._proxied_input_names():
+            port = self.inputs[name]
+            graph_port = graph_inputs.get(name)
+            if graph_port is not None and graph_port.value_type_list == port.value_type_list:
                 continue
-            if self.parent_graph is not None:
-                self.parent_graph.disconnect_all_from_node_input(self.name, name)
-            self.inputs[name].unsubscribe(id(self))
-            del self.inputs[name]
-
-        # Add new ports
-        for name, types in target_inputs.items():
-            if name in kept:
+            port.unsubscribe(id(self))
+            remove_node_input_port(self, name)
+        for name, graph_port in graph_inputs.items():
+            if name in self.inputs:
                 continue
-            port = StaticTypeInputPort(name, types)
-            port.subscribe(
-                id(self),
-                lambda values, n=name: self._on_input(n, values),
-            )
-            self.inputs[name] = port
-
-        # Update existing ports if types changed (replace_node_input_port preserves edges)
-        for name, new_types in target_inputs.items():
-            if name not in kept:
-                continue
-            old_port = self.inputs[name]
-            if old_port.value_type_list != new_types:
-                new_port = StaticTypeInputPort(name, new_types)
-                replace_node_input_port(
-                    self,
-                    old_port,
-                    new_port,
-                    lambda values, n=name: self._on_input(n, values),
-                )
-                self.inputs[name] = new_port
-
-        # The target's order: each port moves to the end, one after the other
-        for name in target_inputs:
+            add_node_input_port(self, StaticTypeInputPort(name, graph_port.value_type_list))
+            if self._is_open:
+                self._open_input(name)
+        for name in graph_inputs:
             self.inputs[name] = self.inputs.pop(name)
 
-    def _sync_outputs(self, graph: BaseNodeGraph):
-        """Sync output ports with differential update, cloning from graph.
-
-        Like the inputs, the ports end up in the target graph's order and
-        every step follows a list's order.
-        """
-        target_outputs = {n: p.value_type_list for n, p in graph.outputs.items()}
-        current_names = list(self.outputs)
-        kept = {name for name in current_names if name in target_outputs}
-        old_graph = self._graph
-
-        # Unsubscribe all from old graph first
-        if old_graph is not None:
-            for name in current_names:
-                if name in old_graph.outputs:
-                    old_graph.outputs[name].unsubscribe(id(self))
-
-        # Remove ports that no longer exist
-        for name in current_names:
-            if name in kept:
+        # Outputs: ports of this node (not the target's own), in the target's order
+        for name in list(self.outputs):
+            graph_port = graph_outputs.get(name)
+            if (
+                graph_port is not None
+                and graph_port.value_type_list == self.outputs[name].value_type_list
+            ):
                 continue
-            if self.parent_graph is not None:
-                self.parent_graph.disconnect_all_from_node_output(self.name, name)
-            del self.outputs[name]
-
-        # Add new ports (clone from graph)
-        for name in target_outputs:
-            if name in kept:
+            remove_node_output_port(self, name)
+        for name, graph_port in graph_outputs.items():
+            if name in self.outputs:
                 continue
-            original = graph.outputs[name]
-            port = StaticTypeOutputPort(name, original.value_type_list)
-            self.outputs[name] = port
-
-            if original.current_values is not None:
-                port.dispatch(original.current_values)
-
-        # Update existing ports if types changed
-        for name, new_types in target_outputs.items():
-            if name not in kept:
-                continue
-            old_port = self.outputs[name]
-            if old_port.value_type_list != new_types:
-                new_port = StaticTypeOutputPort(name, new_types)
-                replace_node_output_port(self, old_port, new_port)
-                self.outputs[name] = new_port
-
-                if old_port.current_values is not None:
-                    new_port.dispatch(old_port.current_values)
-
-        # The target's order: each port moves to the end, one after the other
-        for name in target_outputs:
+            add_node_output_port(self, StaticTypeOutputPort(name, graph_port.value_type_list))
+            if self._is_open:
+                self._open_output(name)
+        for name in graph_outputs:
             self.outputs[name] = self.outputs.pop(name)
 
-        # Subscribe to all outputs on new graph
-        for name in target_outputs:
-            graph.outputs[name].subscribe(
-                id(self),
-                lambda values, n=name: self._forward_output(n, values),
-            )
+    # -- the connection ---------------------------------------------------------------------
 
-    def _forward_output(self, port_name: str, values: list[PortValue]):
-        """Forward output values from referenced graph to this node's output."""
-        if port_name in self.outputs:
-            self.outputs[port_name].dispatch(values)
+    def _on_parent_graph_added(self, parent_graph: BaseNodeGraph):
+        # The target as it is now (the flow looked it up as it added the
+        # graph): its ports may have changed since the name was applied
+        flow = parent_graph.parent_flow
+        assert flow is not None  # (the flow is set before the graph is told)
+        self._graph = flow.get_graph(self._graph_name) if self._graph_name else None
+        self._follow_ports()
+        self._open()
 
-    def _on_input(self, port_name: str, values: list[Any]):
+    def _open(self):
+        """Let values pass between the two graphs, from the latest values on.
+
+        The inputs first, then the outputs, each in the target's order: an
+        input passes on the latest value it received, and an output then
+        passes what the target holds (its answer to those inputs) once. As a
+        whole or not at all: when a value that is passed on raises, the
+        connection is closed again and the error is raised.
+        """
         graph = self._graph
-        if graph is None:
+        if self._is_open or graph is None or self.parent_graph is None:
             return
 
-        port = graph.inputs.get(port_name)
-        if port is None:
-            logger.warning(f"{self.name}: Port not found: {port_name}")
+        self._is_open = True
+        try:
+            graph.subscribe_flush_outputs(id(self), self._on_graph_flush_outputs)
+            graph.subscribe_port_added(id(self), self._on_graph_port_added)
+            graph.subscribe_port_removed(id(self), self._on_graph_port_removed)
+
+            # (The names first: what a passed value sets off may change the
+            # target's ports, or give this node another target or close it)
+            for name in tuple(graph.inputs):
+                if self._graph is not graph or not self._is_open:
+                    return
+                self._open_input(name)
+            for name in tuple(graph.outputs):
+                if self._graph is not graph or not self._is_open:
+                    return
+                self._open_output(name)
+        except Exception:
+            self._close()
+            raise
+
+    def _open_input(self, name: str):
+        graph = self._graph
+        assert graph is not None
+        port = self.inputs[name]
+
+        # The value path: the target's port and its flush are looked up once, here
+        dispatch = graph.inputs[name].dispatch
+        flush = graph.flush_outputs
+
+        def pass_on(values: list[PortValue]):
+            dispatch(values)
+            # Dispatching into another graph: its outputs are committed here
+            flush()
+
+        port.subscribe(id(self), pass_on)
+        if port.current_values is not None:
+            pass_on(port.current_values)
+
+    def _open_output(self, name: str):
+        graph = self._graph
+        assert graph is not None
+        port = self.outputs[name]
+        source = graph.outputs[name]
+
+        source.subscribe(id(self), port.dispatch)
+        if source.current_values is not None:
+            port.dispatch(source.current_values)
+
+    def _close(self):
+        """Stop values from passing. The ports and their edges stay; an input
+        keeps the latest value it receives."""
+        if not self._is_open:
             return
+        self._is_open = False
+        for name in self._proxied_input_names():
+            self.inputs[name].unsubscribe(id(self))
+        graph = self._graph
+        if graph is not None:
+            for name in self.outputs:
+                source = graph.outputs.get(name)
+                if source is not None:
+                    source.unsubscribe(id(self))
+            graph.unsubscribe_flush_outputs(id(self))
+            graph.unsubscribe_port_added(id(self))
+            graph.unsubscribe_port_removed(id(self))
 
-        port.dispatch(values)
+    def _on_graph_port_added(self, port: StaticTypePort):
+        self._follow_ports()
+        if self.parent_graph is not None:
+            # The port that came may have passed a value into this graph, and who
+            # changed the target's ports commits the target's outputs only
+            self.parent_graph.flush_outputs()
 
-        graph.flush_outputs()
+    def _on_graph_port_removed(self, port: StaticTypePort):
+        # (An output of the target passed its values on to this node)
+        port.unsubscribe(id(self))
+        self._follow_ports()
 
     def _on_graph_flush_outputs(self):
         if self.parent_graph is not None:
             self.parent_graph.flush_outputs()
-
-    def finalize(self):
-        """Clean up subscriptions when node is removed."""
-        if self._graph is not None:
-            # Unsubscribe from graph's flush_outputs
-            self._graph.unsubscribe_flush_outputs(id(self))
-
-            # Unsubscribe from graph's output ports
-            for name in self.outputs.keys():
-                if name in self._graph.outputs:
-                    self._graph.outputs[name].unsubscribe(id(self))
 
 
 # Per-slot (python cast, numpy dtype) builders for the scalar types

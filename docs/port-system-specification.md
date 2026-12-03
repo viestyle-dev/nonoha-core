@@ -93,6 +93,25 @@ def _on_input(self, values):
     self._last = values[0].copy()
 ```
 
+### Latest Values
+
+A port keeps the values it dispatched last (`current_values`: the arrays
+themselves, so what a sender's reused buffer holds now). A connection that
+is made passes them on once, and from then on every dispatch as it comes:
+
+- an edge, when it is connected (also an invalid edge that delivers again
+  because a port of its name came back);
+- a `GraphProxyNode`'s ports, when its graph becomes one of the flow's graphs.
+
+A port that is replaced because its types changed
+(`replace_node_input_port`, `replace_node_output_port`) passes nothing on:
+its edges are re-evaluated for the new types, and one that fits delivers
+from the next dispatch.
+
+So a receiver may be given values it was given before (the edge to it was
+made again, its graph was started again): it takes them as the same fact,
+not as a new one.
+
 ## Batch Dimension Concept
 
 ### Understanding the Batch Dimension
