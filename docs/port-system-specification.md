@@ -112,6 +112,33 @@ So a receiver may be given values it was given before (the edge to it was
 made again, its graph was started again): it takes them as the same fact,
 not as a new one.
 
+### Dispatch Order and Timing
+
+`dispatch(values)` calls the port's subscribers one after another, in the
+order they are held, and returns when the last one has returned. An edge is
+a subscription: a value travels depth-first, and the whole chain behind one
+edge has run before the next edge of the same output is called. What a
+subscriber writes during the call is seen by the subscribers called after
+it, within the same call. A value into a single value of an input
+(`receive_value_with_index`) is delivered the same way.
+
+A graph built from its definition calls the edges of one output in the
+definition's order. An edge that delivers again after being invalid is
+called last until the graph is built again (see
+[Invalid Edges](nodegraph-architecture.md#invalid-edges)).
+
+An exception raised by a subscriber is not caught: the subscribers after it
+are not called, and it reaches the caller of `dispatch`.
+
+The same holds across an open reference to another graph: a value passes
+into and out of the graph referred to within the same call (see
+[References Between Graphs](nodegraph-architecture.md#references-between-graphs)).
+
+Not covered: dispatching into a port from inside its own dispatch (a
+cycle), subscribing or unsubscribing during a dispatch, and dispatching from
+another thread. What a graph sends to who holds it (a host's clients) is
+not part of the call: it is committed by `flush_outputs`.
+
 ## Batch Dimension Concept
 
 ### Understanding the Batch Dimension

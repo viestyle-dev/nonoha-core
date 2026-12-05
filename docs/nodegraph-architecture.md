@@ -192,6 +192,14 @@ edge from an input of the graph to an output of it is none of them. A value
 is named by its number as a number is written (`in.0`, `in.12`; not `in.01`
 or `in.-1`).
 
+Two ports are joined by one edge at most. An edge from an output to the
+whole of an input, and edges from that output to single values of the input
+(`in.0`, `in.1`), exclude each other; so do two edges from one output to two
+values of one input. The second is refused ("Port is already connected"),
+and a loader keeps it as an invalid edge. To feed two values of one input
+from one output, pass one of them through a node, or give the sender a
+second output.
+
 ### Invalid Edges
 
 An invalid edge is a record of an edge that does not deliver: a port it
@@ -200,27 +208,59 @@ It is a rescue: the wiring of a definition is kept when a plugin's ports
 changed or the graph a node follows lost a port, and it delivers again when
 the port is back. The definition is not rewritten for it.
 
-| Who changed the port | Its edges |
+An edge that is reported valid delivers: its callback is on the port its
+source node has now and feeds the port its target node has now. A graph does
+not hold a valid edge at a port that is not the node's.
+
+| What happens to a port | Its edges |
 | --- | --- |
-| Something outside the node (a load finds a port the node does not have; the graph a GraphProxy follows loses a port) | Kept as invalid edges |
-| The node's own setting (a property removes the port, a GraphProxy gets another `graph_name`) | Removed with the port |
-| The types of a port change (the port stays) | The ones that do not fit stay as invalid edges |
+| The port goes and nothing drops its edges (`remove_node_input_port` / `remove_node_output_port`; a node takes the port out of `inputs` / `outputs` itself; a load finds a port the node does not have; the graph a GraphProxy follows loses a port) | Kept as invalid edges. They deliver again when a port of that name is back and the types fit |
+| The node drops them (`disconnect_all_from_node_input` / `_output`; a GraphProxy gets another `graph_name`) | Removed with the port |
+| The types of a port change (`replace_node_input_port` / `replace_node_output_port`, or another port put under the same name) | The ones that fit deliver into the new port; the others stay as invalid edges |
 | A node, or a port of the graph, is removed; an edge is disconnected | Removed, invalid ones too |
+
+A node that assigns its ports itself is looked at when it reports a change
+(`notify_node_updated`, `notify_properties_changed`); from then on its edges
+are as in the table. Until it reports, the graph does not know: a node that
+changes its ports always reports. An edge that delivers again is called
+after the other edges of its source, until the graph is built again.
+
+#### Ports That Follow a Property
+
+A node whose ports follow a property chooses what becomes of the edges at a
+port it takes away:
+
+- Keep them: `remove_node_input_port` / `remove_node_output_port`. The edges
+  stay in the definition as invalid edges (`valid` is false) and deliver
+  again when `add_node_input_port` / `add_node_output_port` gives a port of
+  that name whose types fit. Use this when the port may come back. An input
+  also gets back its dispatch flags when it has as many values.
+- Drop them: `disconnect_all_from_node_input` /
+  `disconnect_all_from_node_output` before the port goes.
+- Change its types: `replace_node_input_port` / `replace_node_output_port`.
+  An input keeps its dispatch flags when it has as many values.
+
+A node that assigns to `self.inputs` / `self.outputs` itself gets the first
+of the three (its edges are kept) once it calls `notify_node_updated` or
+`notify_properties_changed`; another port it put under a name is taken as
+the third, except that the dispatch flags are the new port's own. An edge
+that stays invalid for good (its port never comes back) stays in the
+definition until it is disconnected.
 
 A loader keeps an edge it cannot make with `add_invalid_edge` (and says so
 in its log); the graph runs all the same. The graph remembers where such an
 edge is, only on the paths where one comes about (an edge a loader cannot
-make, a port that goes for a reason outside the node, an input whose values
-become fewer), so that removing a node finds its edges through its ports and
-what it remembered, never by looking at every edge.
+make, a port that goes while its edges are kept, an input whose values
+become fewer), and the ports it saw each node have last, so that removing a
+node finds its edges through its ports and what the graph remembered, never
+by looking at every edge.
 
 ## Data Flow Process
 
-1. **Input**: Values enter from graph input ports or other nodes' output ports
-2. **Receive**: Input ports receive values through `receive_value`
-3. **Process**: Nodes process values through callbacks
-4. **Send**: Output ports send values through `dispatch_value`
-5. **Propagate**: Values are transmitted to the next connected ports
+A value enters at an input of the graph or leaves a node's output, and is
+passed on by `dispatch` along the edges, one subscriber after another. The
+order, the timing and what is not covered are in
+[Dispatch Order and Timing](port-system-specification.md#dispatch-order-and-timing).
 
 ## Lifecycle
 
@@ -236,6 +276,20 @@ A node goes through these steps, each on the event loop:
 Who removes a graph awaits `graph.wait_finalized()` before it starts
 anything else: what a node held (a device, a file, a child process) is free
 when the next one takes it, and the event loop was never blocked.
+
+- `finalize` is also called for a node that was never activated: a
+  definition built only to be checked, a graph that failed to start, the
+  instance a registry makes to read a node type. Release only what this
+  node took.
+- A new definition is built (`__init__`, `set_properties`) while the graph
+  it replaces still runs; the old nodes are finalized and waited for before
+  the new ones are activated.
+- Nodes are activated, and finalized, in the order of the definition, after
+  every node of the graph exists.
+- When `activate` raises while a graph starts, the graph does not start:
+  every node of it is finalized, activated or not. When `finalize` raises,
+  the other nodes are still finalized and the first error is raised
+  afterwards.
 
 ## References Between Graphs
 
@@ -287,7 +341,9 @@ have are removed. A name that arrives as a value on the proxy's
 named must be in the flow by then, and who starts graphs knows of that
 reference only from then on (a definition does not show it).
 
-A node whose ports follow something outside its graph gives and takes them
+A node gives and takes its ports while its graph runs (here: they follow
+another graph; a node's own property is the same, see
+[Ports That Follow a Property](#ports-that-follow-a-property))
 with `add_node_input_port` / `remove_node_input_port` and
 `add_node_output_port` / `remove_node_output_port`: a port that goes leaves
 its edges as invalid edges and its dispatch flags with the graph, a port
@@ -312,7 +368,36 @@ from `missing_input_flags` (written only by the graph).
 - Values are handled as NumPy arrays
 - Supports flexible connections with "Any" type
 
+An edge is made only where the source's data type can be cast to the
+target's without loss (as numpy's `can_cast(..., casting="safe")`: f32 into
+f64, not f64 into f32). An edge that narrows is refused ("Port is not
+connectable"), and a loader keeps it as an invalid edge. To narrow on
+purpose, put an `AsType` node between the two ports.
+
 > **📚 For detailed specification**: See [Port System Specification](port-system-specification.md)
+
+## What a Node Reads of Its Graph
+
+### Data Folder
+
+A node reads and writes its graph's files under
+`self.parent_graph.persist.data_dir_path` (a `Path`; for a graph stored as a
+folder, `<graph>.vng/data`). Every kind of persist has it. Use it from
+`activate` on: `__init__` has no parent graph. `persist` is `None` for a
+graph that is not stored, and the folder may not exist yet: create it before
+writing. A host may serve the same folder to its clients.
+
+### Hidden Mark
+
+`graph.hidden` says whether the graph is marked hidden: who holds the graph
+(a host) shows what is inside it only to the clients it trusts fully. A node
+that gives out what the graph holds reads it instead of the definition.
+`graph.subscribe_hidden_changed(key, callback)` calls `callback(hidden)`
+when the mark changes while the graph runs (`unsubscribe_hidden_changed(key)`
+ends it); the callback must not raise. A graph that is not stored is not
+hidden. The callbacks are called in the same step as the mark changes,
+before the request that changed it is answered: no client is served between
+the two.
 
 ## Persistence
 
