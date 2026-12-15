@@ -138,7 +138,7 @@ class WaveGeneratorNode(BaseNode):
         updates: dict[str, PropertyDataType] = {}
         for key in ("frequency", "amplitude", "offset", "phase"):
             if key in properties:
-                value = float(properties[key])  # type: ignore[arg-type]
+                value = float(properties[key])
                 if not math.isfinite(value):
                     raise ValueError(f"{key} must be a finite number, got {value}")
                 updates[key] = value
@@ -156,12 +156,12 @@ class WaveGeneratorNode(BaseNode):
     def _mirror(self):
         """Fold the properties into the constants used per block."""
         p = self.properties
-        amplitude = float(p["amplitude"])  # type: ignore[arg-type]
-        offset = float(p["offset"])  # type: ignore[arg-type]
+        amplitude = float(p["amplitude"])
+        offset = float(p["offset"])
         waveform = str(p["waveform"])
-        self._frequency = float(p["frequency"])  # type: ignore[arg-type]
+        self._frequency = float(p["frequency"])
         self._waveform = waveform
-        self._constant_cycles = float(p["phase"]) * _INV_TWO_PI + _SHIFT[waveform]  # type: ignore[arg-type]
+        self._constant_cycles = float(p["phase"]) * _INV_TWO_PI + _SHIFT[waveform]
         self._sine_unscaled = amplitude == 1.0 and offset == 0.0
         if waveform == "sine":  # amplitude * sin(2pi u) + offset
             self._scale, self._bias = amplitude, offset

@@ -73,7 +73,7 @@ _DATA_TYPE_TO_NUMPY_DTYPE: dict[DataType, np.dtype] = {
     DataType.Float64:    np.dtype(np.float64),
     DataType.Complex64:  np.dtype(np.complex64),
     DataType.Complex128: np.dtype(np.complex128),
-    DataType.String:     np.dtypes.StringDType(), # type: ignore
+    DataType.String:     np.dtypes.StringDType(),
 }
 # fmt: on
 

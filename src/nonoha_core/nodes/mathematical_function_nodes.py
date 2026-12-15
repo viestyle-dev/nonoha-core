@@ -122,7 +122,7 @@ class AbsNode(BaseNode):
                 raise ValueError(f"Unsupported data type: {in_type.data_type}")
 
     def _on_input_value(self, values: list[PortValue]):
-        value_array: np.ndarray = values[0]  # type: ignore
+        value_array: np.ndarray = values[0]
 
         out = np.abs(value_array)
 
@@ -686,6 +686,6 @@ class SqrtNode(BaseNode):
             self.parent_graph.notify_node_updated(self)
 
     def _on_input_in(self, values: list[PortValue]):
-        value_array: np.ndarray = values[0]  # type: ignore
+        value_array: np.ndarray = values[0]
         out = np.sqrt(value_array)
         self._output_out.dispatch([out])
