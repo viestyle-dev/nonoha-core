@@ -1126,3 +1126,227 @@ def test_a_key_kept_at_a_value_the_port_has_finds_its_edge_once():
 
         assert list(graph.get_edges()) == []
 
+
+
+# --- a node that assigns its port tables itself: the graph looks again when it reports ---
+
+
+class _OwnPortsNode(BaseNode):
+    """One input and one output per name, assigned to ``inputs`` / ``outputs``
+    directly. A port whose name stays is the same port, unless ``value_type``
+    is given: then every port is a new one."""
+
+    def __init__(self, name: str):
+        super().__init__(name, "OwnPorts")
+        self.value_type = PortValueType(DataType.Float32)
+        self.received: list = []
+        self.set_names(["a", "b"])
+
+    def _make_input(self, port_name: str):
+        port = StaticTypeInputPort(port_name, [self.value_type])
+        port.subscribe(
+            id(self),
+            lambda values, port_name=port_name: self.received.append((port_name, float(values[0][0]))),
+        )
+        return port
+
+    def set_names(self, names, value_type=None, report="node"):
+        old_inputs, old_outputs = ({}, {}) if value_type is not None else (self.inputs, self.outputs)
+        if value_type is not None:
+            self.value_type = value_type
+        self.inputs = {n: old_inputs[n] if n in old_inputs else self._make_input(n) for n in names}
+        self.outputs = {
+            n: old_outputs[n] if n in old_outputs else StaticTypeOutputPort(n, [self.value_type]) for n in names
+        }
+        if self.parent_graph is not None:
+            if report == "node":
+                self.parent_graph.notify_node_updated(self)
+            elif report == "properties":
+                self.parent_graph.notify_properties_changed(self)
+
+
+def _f32(value: float):
+    return np.array([value], dtype=np.float32)
+
+
+def _valid(graph: BaseNodeGraph):
+    return {key: edge.valid for key, edge in graph._edges.items()}
+
+
+def _own_ports_graph():
+    """xa.out -> n.a, xb.out -> n.b, n.a -> sa.in, n.b -> sb.in"""
+    f32 = PortValueType(DataType.Float32)
+    graph = BaseNodeGraph("g", {})
+    nodes = (SourceNode("xa", f32), SourceNode("xb", f32), _OwnPortsNode("n"), SinkNode("sa", [f32]), SinkNode("sb", [f32]))
+    for node in nodes:
+        graph.add_node(node)
+    graph.connect_nodes("xa", "out", "n", "a")
+    graph.connect_nodes("xb", "out", "n", "b")
+    graph.connect_nodes("n", "a", "sa", "in")
+    graph.connect_nodes("n", "b", "sb", "in")
+    return (graph, *nodes)
+
+
+IN_A, IN_B, OUT_A, OUT_B = ("xa.out", "n.a"), ("xb.out", "n.b"), ("n.a", "sa.in"), ("n.b", "sb.in")
+
+
+@pytest.mark.parametrize("report", ["node", "properties"])
+def test_an_output_a_node_takes_out_of_its_table_keeps_its_edges_and_delivers_when_it_is_back(report):
+    graph, _, _, node, sink_a, sink_b = _own_ports_graph()
+    persist = _EdgeWritesPersist()
+    graph.set_persist(persist)
+    edges = list(graph.get_edges())
+    old_b = node.outputs["b"]
+
+    node.set_names(["a"], report=report)
+
+    # The edge of the port that went is kept as an invalid edge; the port
+    # itself delivers nowhere any more
+    assert _valid(graph) == {IN_A: True, IN_B: False, OUT_A: True, OUT_B: False}
+    old_b.dispatch([_f32(1.0)])
+    node.outputs["a"].dispatch([_f32(2.0)])
+    assert sink_b.received == [] and len(sink_a.received) == 1
+
+    node.set_names(["a", "b"], report=report)
+
+    # A new port of that name: the edge is on it and delivers
+    assert node.outputs["b"] is not old_b
+    assert list(graph.get_edges()) == edges and all(_valid(graph).values())
+    assert graph._edges[OUT_B].source is node.outputs["b"]
+    node.outputs["b"].dispatch([_f32(3.0)])
+    assert len(sink_b.received) == 1 and float(sink_b.received[0][0][0]) == 3.0
+    assert persist.edge_writes == 0  # (a definition stores the ends only)
+
+
+@pytest.mark.parametrize("report", ["node", "properties"])
+def test_an_input_a_node_takes_out_of_its_table_keeps_its_edges_and_is_fed_when_it_is_back(report):
+    graph, source_a, source_b, node, _, _ = _own_ports_graph()
+    old_b = node.inputs["b"]
+
+    node.set_names(["a"], report=report)
+
+    # Nothing reaches the port that went (the edge's callback is off its source)
+    assert _valid(graph) == {IN_A: True, IN_B: False, OUT_A: True, OUT_B: False}
+    source_b.send(_f32(1.0))
+    source_a.send(_f32(5.0))
+    assert node.received == [("a", 5.0)]
+
+    node.set_names(["a", "b"], report=report)
+
+    # A new port of that name: the edge feeds it, and passed its source's latest value on
+    assert node.inputs["b"] is not old_b and all(_valid(graph).values())
+    assert graph._edges[IN_B].target is node.inputs["b"]
+    assert node.received == [("a", 5.0), ("b", 1.0)]
+    source_b.send(_f32(2.0))
+    assert node.received[-1] == ("b", 2.0)
+
+
+def test_a_port_that_is_back_with_types_that_do_not_fit_leaves_its_edges_invalid():
+    f32, f64, i32 = (PortValueType(t) for t in (DataType.Float32, DataType.Float64, DataType.Int32))
+    graph, source_a, source_b, node, sink_a, sink_b = _own_ports_graph()
+
+    # Outputs f64 into f32 inputs (narrowing), inputs f64 from f32 outputs (fits)
+    node.set_names(["a"])
+    node.set_names(["a", "b"], value_type=f64)
+    assert _valid(graph) == {IN_A: True, IN_B: True, OUT_A: False, OUT_B: False}
+    node.outputs["b"].dispatch([np.array([1.0])])
+    assert sink_b.received == []
+
+    # Inputs i32 from f32 outputs (does not fit), outputs i32 into f32 inputs (does not fit)
+    node.set_names(["a"])
+    node.set_names(["a", "b"], value_type=i32)
+    assert not any(_valid(graph).values())
+    source_b.send(_f32(1.0))
+    assert node.received == []
+
+    # The types fit again: every edge delivers, into and from the ports the node has now
+    node.set_names(["a", "b"], value_type=f32)
+    assert all(_valid(graph).values())
+    source_b.send(_f32(2.0))
+    node.outputs["b"].dispatch([_f32(3.0)])
+    assert node.received[-1] == ("b", 2.0) and float(sink_b.received[-1][0][0]) == 3.0
+    assert graph._edges[OUT_A].source is node.outputs["a"] and graph._edges[IN_A].target is node.inputs["a"]
+
+
+@pytest.mark.parametrize("report", ["node", "properties", None])
+def test_removing_a_node_that_took_ports_out_of_its_tables_leaves_no_edge(report):
+    graph, source_a, source_b, node, _, _ = _own_ports_graph()
+    node.set_names(["a"], report=report)  # (None: the graph was not told)
+
+    graph.remove_node("n")
+
+    assert list(graph.get_edges()) == []
+    assert not any(graph._source_port_to_edges.values()) and not any(graph._target_port_to_edges.values())
+    assert "n" not in graph._seen_ports and "n" not in graph._missing_port_keys
+    source_b.send(_f32(1.0))
+    assert node.received == []
+
+
+def test_ports_taken_and_given_with_the_functions_are_not_handled_again_when_the_node_reports():
+    f32 = PortValueType(DataType.Float32)
+    graph, src, snk = _make_graph_with_edge(f32, [f32])
+    key = ("src.out", "snk.in")
+    out_port, in_port = src.outputs["out"], snk.inputs["in"]
+
+    remove_node_output_port(src, "out")
+    graph.notify_node_updated(src)
+    assert _valid(graph) == {key: False}
+    add_node_output_port(src, out_port)
+    graph.notify_properties_changed(src)
+    assert _valid(graph) == {key: True}
+    src.send(_f32(4.0))
+    assert len(snk.received) == 1
+
+    remove_node_input_port(snk, "in")
+    graph.notify_node_updated(snk)
+    assert _valid(graph) == {key: False}
+    add_node_input_port(snk, in_port)  # (passes the latest value on, once)
+    graph.notify_node_updated(snk)
+    assert _valid(graph) == {key: True} and len(snk.received) == 2
+    src.send(_f32(5.0))
+    assert len(snk.received) == 3
+
+
+def test_a_node_that_drops_the_edges_of_a_port_it_exchanges_has_none_when_it_reports():
+    f32 = PortValueType(DataType.Float32)
+    graph, src, snk = _make_graph_with_edge(f32, [f32])
+
+    graph.disconnect_all_from_node_output("src", "out")
+    src.outputs["out"] = StaticTypeOutputPort("out", [f32])
+    graph.notify_node_updated(src)
+
+    assert list(graph.get_edges()) == []
+    src.outputs["out"].dispatch([_f32(1.0)])
+    assert snk.received == []
+
+
+def test_a_port_exchanged_under_its_name_takes_the_edges_that_fit():
+    graph, source_a, _, node, sink_a, _ = _own_ports_graph()
+    old_out, old_in = node.outputs["a"], node.inputs["a"]
+
+    node.set_names(["a", "b"], value_type=PortValueType(DataType.Float32))
+
+    assert all(_valid(graph).values())
+    assert node.outputs["a"] is not old_out and node.inputs["a"] is not old_in
+    old_out.dispatch([_f32(1.0)])
+    assert sink_a.received == []
+    node.outputs["a"].dispatch([_f32(2.0)])
+    source_a.send(_f32(3.0))
+    assert len(sink_a.received) == 1 and node.received == [("a", 3.0)]
+
+
+def test_a_graph_tells_when_its_hidden_mark_changes():
+    graph = BaseNodeGraph("g", {})
+    calls = []
+    assert graph.hidden is False
+
+    graph.subscribe_hidden_changed(1, lambda hidden: calls.append((hidden, graph.hidden)))
+    graph.set_hidden(True)
+    assert calls == [(True, True)]  # called before set_hidden returns, the mark already changed
+    graph.set_hidden(True)
+    assert len(calls) == 1  # (the mark did not change)
+
+    graph.unsubscribe_hidden_changed(1)
+    graph.unsubscribe_hidden_changed(1)  # (not registered: ignored)
+    graph.set_hidden(False)
+    assert graph.hidden is False and len(calls) == 1
