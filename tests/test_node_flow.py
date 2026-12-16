@@ -137,7 +137,7 @@ def test_a_graph_that_cannot_be_told_is_not_added():
 class ReferNode(BaseNode, GraphReferrer):
     """Node that refers to the graphs its property names (comma-separated)."""
 
-    PROPERTIES = {"to": {"description": "The graphs referred to", "default_value": ""}}
+    PROPERTIES = {"to": {"description": "The graphs referred to", "data_type": "str", "default_value": ""}}
 
     def __init__(self, name: str, order: list[str]):
         super().__init__(name, "Refer")

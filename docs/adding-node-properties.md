@@ -40,6 +40,8 @@ class MeanNode(BaseNode):
 - `data_type`: the type of the property's input port (see "Property Data Types"). The node gets an input port `@axis` of this type.
 - `default_value`: the initial value. `BaseNode.__init__` puts it in `self.properties`; it is the only place that states it.
 
+The three fields are required (`PropertyDescription` in `nonoha_core.node`): a type checker reports a declaration without one, and a node whose `PROPERTIES` lacks `data_type` or `default_value` raises `KeyError` when it is made. `min_value` and `max_value` are the only optional fields.
+
 The order of `PROPERTIES` is the order the editor shows.
 
 ### Step 2: Read the Default in the Constructor

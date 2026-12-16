@@ -61,11 +61,17 @@ classDiagram
         +dispatch_value(value, index)
     }
 
-    class Edge {
-        +output_node: str
-        +output_port: str
-        +input_node: str
-        +input_port: str
+    class WholeDelivery {
+        +source: StaticTypePort
+        +port: StaticTypePort
+        +callback()
+    }
+
+    class ValueDelivery {
+        +source: StaticTypePort
+        +port: StaticTypeInputPort
+        +index: int
+        +callback()
     }
 
     BaseNodeGraph --|> BaseNode : inherits
@@ -73,12 +79,24 @@ classDiagram
     BaseNode "1" *-- "0..*" StaticTypeOutputPort : output ports
     BaseNodeFlow "1" o-- "0..*" BaseNodeGraph : named graphs
     BaseNodeGraph "1" *-- "0..*" BaseNode : manages nodes
-    BaseNodeGraph "1" *-- "0..*" Edge : manages connections
+    BaseNodeGraph "1" *-- "0..*" WholeDelivery : delivering edges
+    BaseNodeGraph "1" *-- "0..*" ValueDelivery : delivering edges
     StaticTypeInputPort --|> StaticTypePort : inherits
     StaticTypeOutputPort --|> StaticTypePort : inherits
-    Edge ..> BaseNode : references
-    Edge ..> StaticTypePort : references
+    WholeDelivery ..> StaticTypePort : source, port
+    ValueDelivery ..> StaticTypePort : source
+    ValueDelivery ..> StaticTypeInputPort : port
 ```
+
+`_edges` maps an edge's key `(source key, target key)` to its record,
+`Edge = WholeDelivery | ValueDelivery | None`. The two record types share no
+base class: `WholeDelivery` feeds a whole port (a node's input, or an output
+of the graph), `ValueDelivery` feeds one value (`index`) of a node's input
+port. `None` is an invalid edge (a port is not there, or the types do not
+fit); the graph keeps its key and makes it deliver again when the ports
+allow. Each record's `callback()` builds what the edge does with its source's
+values, so connecting, reconnecting and replacing a port build it in one
+place.
 
 ## Data Flow Diagram
 
