@@ -314,7 +314,11 @@ when the next one takes it, and the event loop was never blocked.
 A node may refer to another graph of the same flow by name (a
 `GraphProxyNode` to its target). Such a node class is also a `GraphReferrer`
 and answers which graphs it refers to now (`referenced_graph_names()`); the
-flow asks no other node (a graph knows them from when they are added). The
+flow asks no other node (a graph knows them from when they are added: it
+asks `isinstance(node, GraphReferrer)` once per added node). A class is a
+`GraphReferrer` only by inheriting it (`class X(BaseNode, GraphReferrer)`);
+`GraphReferrer.register()` is refused, and a class that leaves
+`referenced_graph_names()` out is not instantiated. The
 rule: **a graph runs only while the graphs it refers
 to run, and those are not exchanged under it.**
 

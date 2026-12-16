@@ -1,4 +1,4 @@
-from abc import ABC, abstractmethod
+from abc import ABC, ABCMeta, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,6 +8,7 @@ from typing import (
     Generic,
     Iterable,
     KeysView,
+    NoReturn,
     TypeAlias,
     TypeVar,
     TypedDict,
@@ -1653,7 +1654,26 @@ def replace_node_output_port(
 TGraph = TypeVar("TGraph", bound=BaseNodeGraph)
 
 
-class GraphReferrer(ABC):
+class _InterfaceMeta(ABCMeta):
+    """The class of an interface: a class is of it only by inheriting it.
+
+    Abstract methods are as with ``ABC``: a class that leaves one out is not
+    instantiated, and a type checker says so. ``isinstance`` and
+    ``issubclass`` are answered from the inheritance alone, as for any plain
+    class. ``ABCMeta`` would also count the classes given to ``register``,
+    which no type checker sees and which need not have the methods, and it
+    looks for them in Python on every question (a graph asks every node it
+    adds); here ``register`` is refused.
+    """
+
+    __instancecheck__ = type.__instancecheck__
+    __subclasscheck__ = type.__subclasscheck__
+
+    def register(cls, subclass: type) -> NoReturn:
+        raise TypeError(f"{cls.__name__} is implemented by inheriting it, not by register()")
+
+
+class GraphReferrer(metaclass=_InterfaceMeta):
     """The interface of a node that refers to other graphs of its flow.
 
     An interface only: abstract methods, no state and no behavior. A node
