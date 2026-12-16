@@ -349,7 +349,7 @@ _VALUE_BUILDERS: dict[DataType, tuple[Callable[[Any], Any], Any]] = {
     DataType.Float32: (float, np.float32),
     DataType.Float64: (float, np.float64),
     DataType.Bool: (bool, np.bool_),
-    DataType.String: (str, np.dtypes.StringDType()),  # type: ignore
+    DataType.String: (str, np.dtypes.StringDType()),
 }
 
 

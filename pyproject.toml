@@ -35,6 +35,15 @@ nonoha_core = "nonoha_core._testing"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+# Type checking: standard mode. A suppression only counts as
+# `# pyright: ignore[rule]` with the reason on its line; an unneeded one is an error.
+[tool.pyright]
+include                           = ["src"]
+typeCheckingMode                  = "standard"
+pythonVersion                     = "3.11"
+enableTypeIgnoreComments          = false
+reportUnnecessaryTypeIgnoreComment = "error"
+
 [build-system]
 requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"

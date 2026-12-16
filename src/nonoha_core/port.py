@@ -154,10 +154,10 @@ class StaticTypeInputPort(StaticTypePort):
 
         if self.dispatch_flags[index] and self._pending == 0:
             # Expand code for best performance
-            # self.dispatch(store)  # type: ignore
+            # self.dispatch(store)
 
             # _pending == 0 guarantees every slot is filled (non-None)
-            values_store: list[PortValue] = store  # type: ignore
+            values_store: list[PortValue] = store  # pyright: ignore[reportAssignmentType]  (_pending == 0: every slot is filled)
 
             self._current_values = values_store
 

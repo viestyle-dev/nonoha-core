@@ -349,7 +349,7 @@ class StringValueNode(BaseNode):
         # via dispatch; committing buffered graph outputs is the graph's concern.
         if self._dispatch_on_init and self._output_value.current_values is None:
             self._output_value.dispatch(
-                [np.array([self._default], dtype=np.dtypes.StringDType)]  # type: ignore
+                [np.array([self._default], dtype=np.dtypes.StringDType)]
             )
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
@@ -375,7 +375,7 @@ class StringValueNode(BaseNode):
 
         if default_changed and self._dispatch_on_init and self._is_active:
             self._output_value.dispatch(
-                [np.array([default], dtype=np.dtypes.StringDType)]  # type: ignore
+                [np.array([default], dtype=np.dtypes.StringDType)]
             )
             if self.parent_graph is not None:
                 self.parent_graph.flush_outputs()
@@ -385,7 +385,7 @@ class StringValueNode(BaseNode):
         # input and of dispatch_on_init state. Makes this node usable as a
         # pulse-triggered constant emitter.
         self._output_value.dispatch(
-            [np.array([self._default], dtype=np.dtypes.StringDType())]  # type: ignore[call-arg]
+            [np.array([self._default], dtype=np.dtypes.StringDType())]
         )
 
 
@@ -505,7 +505,7 @@ class ArrayValueNode(BaseNode):
 
                 # Convert to appropriate dtype based on data_type
                 if value_type.data_type == DataType.String:
-                    default_array = np.array(parsed_list, dtype=np.dtypes.StringDType)  # type: ignore
+                    default_array = np.array(parsed_list, dtype=np.dtypes.StringDType)
                 elif value_type.data_type in [DataType.Complex64, DataType.Complex128]:
                     # Parse complex numbers from string list: ["1+2j", "3+4j"]
                     # or from [real, imag] pairs: [[1, 2], [3, 4]]
