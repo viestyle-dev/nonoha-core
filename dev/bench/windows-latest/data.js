@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796267943520,
+  "lastUpdate": 1797388098526,
   "repoUrl": "https://github.com/viestyle-dev/nonoha-core",
   "entries": {
     "nonoha-core Benchmark (windows-latest)": [
@@ -1200,6 +1200,156 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.000001075078187640208",
             "extra": "mean: 5.32409403089639 usec\nrounds: 99010"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "fivetwothreesix@gmail.com",
+            "name": "IOE",
+            "username": "ContentsViewer"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "daee9e62cbc2bd1b5c1828018ecb17c0e4f704b6",
+          "message": "Type the core without blanket suppressions (C1: settings, suppressions, _testing) (#4)\n\n- pyproject.toml: [tool.pyright] standard, Python 3.11; `# type: ignore`\n  no longer counts and an unneeded suppression is an error.\n- Remove 25 `# type: ignore` lines in data_type.py, port.py and nodes/.\n  Three stay as `# pyright: ignore[rule]` with the reason on the line\n  (port.py: _pending == 0 fills every slot; fft_nodes.py x2: numpy's\n  strides type).\n- ComposeNode: build the list of received values without None slots.\n- PackbitsNode: check bitorder before use (was a str typed as BitOrder).\n- _testing: test the dispatched value with isinstance(np.ndarray) instead\n  of hasattr(value, \"ndim\").\n- docs/building-dataflow-applications.md: the output example uses\n  PortValue.tolist() without hasattr; the dynamic port example uses\n  add_node_input_port and notify_node_updated instead of _persist.\n\npyright 1.1.414 (these settings): 29 -> 23, no new diagnostic.",
+          "timestamp": "2026-12-16T11:24:29+09:00",
+          "tree_id": "39d6391a31428a3f77201b4f1d669a1c0f1e8a0d",
+          "url": "https://github.com/viestyle-dev/nonoha-core/commit/daee9e62cbc2bd1b5c1828018ecb17c0e4f704b6"
+        },
+        "date": 1797388095607,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "benchmarks/test_endian_conversion.py::test_frombuffer_big_to_native",
+            "value": 20128.500699605025,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000007955841270986951",
+            "extra": "mean: 49.68079912775732 usec\nrounds: 21098"
+          },
+          {
+            "name": "benchmarks/test_endian_conversion.py::test_astype_native_to_big",
+            "value": 20717.467609696927,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000006427051556936779",
+            "extra": "mean: 48.2684476133533 usec\nrounds: 21599"
+          },
+          {
+            "name": "benchmarks/test_endian_conversion.py::test_total_cost_convert_once",
+            "value": 1459.6355719100595,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00016229422149744907",
+            "extra": "mean: 685.1025141100209 usec\nrounds: 1949"
+          },
+          {
+            "name": "benchmarks/test_node_compute.py::test_add_node",
+            "value": 385257.31220316555,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000029086715004420938",
+            "extra": "mean: 2.595667799999319 usec\nrounds: 50000"
+          },
+          {
+            "name": "benchmarks/test_node_compute.py::test_fft_node",
+            "value": 50073.30630149602,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00005644254614871173",
+            "extra": "mean: 19.970720406975072 usec\nrounds: 61729"
+          },
+          {
+            "name": "benchmarks/test_node_compute.py::test_values_buffer_node",
+            "value": 56.02835184011421,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00195891564131341",
+            "extra": "mean: 17.848106666668663 msec\nrounds: 60"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_dispatch_10_callbacks",
+            "value": 921505.9121053122,
+            "unit": "iter/sec",
+            "range": "stddev: 3.2883386535512693e-7",
+            "extra": "mean: 1.0851802325551618 usec\nrounds: 98040"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_dispatch_100_callbacks",
+            "value": 209192.71273605456,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000012067472378093463",
+            "extra": "mean: 4.780281238867691 usec\nrounds: 112360"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_dispatch_large_payload",
+            "value": 912702.6020119804,
+            "unit": "iter/sec",
+            "range": "stddev: 2.6617147850000294e-7",
+            "extra": "mean: 1.0956471448587086 usec\nrounds: 97088"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_receive_value_with_index",
+            "value": 5135222.458040646,
+            "unit": "iter/sec",
+            "range": "stddev: 3.7485042163098035e-8",
+            "extra": "mean: 194.73353066401464 nsec\nrounds: 54055"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_dispatch_chain_10",
+            "value": 121117.93972570081,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000021071893506864936",
+            "extra": "mean: 8.256415212021672 usec\nrounds: 129871"
+          },
+          {
+            "name": "benchmarks/test_port_subscribe.py::test_subscribe_1000",
+            "value": 236.75515658579934,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00021860619259410658",
+            "extra": "mean: 4.223772839505623 msec\nrounds: 243"
+          },
+          {
+            "name": "benchmarks/test_port_subscribe.py::test_unsubscribe_middle",
+            "value": 755.6939651033082,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00008519474500955418",
+            "extra": "mean: 1.3232870000004482 msec\nrounds: 100"
+          },
+          {
+            "name": "benchmarks/test_port_subscribe.py::test_subscribe_unsubscribe_cycle",
+            "value": 7401.531559434451,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000016198348919168406",
+            "extra": "mean: 135.10717234264007 usec\nrounds: 7752"
+          },
+          {
+            "name": "benchmarks/test_serialization.py::test_to_bytes_f32_small",
+            "value": 415051.1628187527,
+            "unit": "iter/sec",
+            "range": "stddev: 4.693735198892771e-7",
+            "extra": "mean: 2.4093415211960463 usec\nrounds: 43479"
+          },
+          {
+            "name": "benchmarks/test_serialization.py::test_to_bytes_f32_large",
+            "value": 108915.72704182113,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00002193371955867617",
+            "extra": "mean: 9.181410501130136 usec\nrounds: 120482"
+          },
+          {
+            "name": "benchmarks/test_serialization.py::test_to_bytes_multi_value",
+            "value": 126316.36408950994,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000002406866947872119",
+            "extra": "mean: 7.916630653581693 usec\nrounds: 135136"
+          },
+          {
+            "name": "benchmarks/test_serialization.py::test_to_bytes_string",
+            "value": 149802.17611410245,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000020325410282205616",
+            "extra": "mean: 6.675470450030796 usec\nrounds: 158731"
           }
         ]
       }
