@@ -61,11 +61,17 @@ classDiagram
         +dispatch_value(value, index)
     }
 
-    class Edge {
-        +output_node: str
-        +output_port: str
-        +input_node: str
-        +input_port: str
+    class PortEdge {
+        +source: StaticTypePort
+        +target: StaticTypePort
+        +callback()
+    }
+
+    class SlotEdge {
+        +source: StaticTypePort
+        +target: StaticTypeInputPort
+        +index: int
+        +callback()
     }
 
     BaseNodeGraph --|> BaseNode : inherits
@@ -73,12 +79,29 @@ classDiagram
     BaseNode "1" *-- "0..*" StaticTypeOutputPort : output ports
     BaseNodeFlow "1" o-- "0..*" BaseNodeGraph : named graphs
     BaseNodeGraph "1" *-- "0..*" BaseNode : manages nodes
-    BaseNodeGraph "1" *-- "0..*" Edge : manages connections
+    BaseNodeGraph "1" *-- "0..*" PortEdge : delivering edges
+    BaseNodeGraph "1" *-- "0..*" SlotEdge : delivering edges
     StaticTypeInputPort --|> StaticTypePort : inherits
     StaticTypeOutputPort --|> StaticTypePort : inherits
-    Edge ..> BaseNode : references
-    Edge ..> StaticTypePort : references
+    PortEdge ..> StaticTypePort : source, target
+    SlotEdge ..> StaticTypePort : source
+    SlotEdge ..> StaticTypeInputPort : target
 ```
+
+`_edges` maps an edge's key `(source key, target key)` to its record,
+`Edge = PortEdge | SlotEdge | None`. The two record types share no
+base class: `PortEdge` feeds a whole port (a node's input, or an output
+of the graph), `SlotEdge` feeds one value slot (`index`) of a node's
+input port. `None` is an invalid edge (a port is not there, or the types do not
+fit); the graph keeps its key and makes it deliver again when the ports
+allow. Each record's `callback()` builds what the edge does with its source's
+values: reconnecting an invalid edge and replacing a port take it from there.
+`connect_node_to_output` takes its callback from the record too.
+`connect_input_to_node` and `connect_nodes` (whose edge may feed one value
+slot) build the same callback inline instead: calling `callback()` there
+measured 1.6 to 4.0% more per edge made and dropped, beyond the run-to-run
+swing, while the values' path is the same. The inline code and `callback()`
+are changed together.
 
 ## Data Flow Diagram
 
@@ -242,7 +265,11 @@ when the next one takes it, and the event loop was never blocked.
 A node may refer to another graph of the same flow by name (a
 `GraphProxyNode` to its target). Such a node class is also a `GraphReferrer`
 and answers which graphs it refers to now (`referenced_graph_names()`); the
-flow asks no other node (a graph knows them from when they are added). The
+flow asks no other node (a graph knows them from when they are added: it
+asks `isinstance(node, GraphReferrer)` once per added node). A class is a
+`GraphReferrer` only by inheriting it (`class X(BaseNode, GraphReferrer)`);
+`GraphReferrer.register()` is refused, and a class that leaves
+`referenced_graph_names()` out is not instantiated. The
 rule: **a graph runs only while the graphs it refers
 to run, and those are not exchanged under it.**
 

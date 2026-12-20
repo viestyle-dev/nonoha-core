@@ -206,7 +206,7 @@ def test_replace_output_port_preserves_compatible_edge():
     # Edge should be valid
     edges = list(graph._edges.values())
     assert len(edges) == 1
-    assert edges[0].valid is True
+    assert edges[0] is not None
 
 
 def test_replace_output_port_invalidates_incompatible_edge():
@@ -223,7 +223,7 @@ def test_replace_output_port_invalidates_incompatible_edge():
     # Edge should be invalid
     edges = list(graph._edges.values())
     assert len(edges) == 1
-    assert edges[0].valid is False
+    assert edges[0] is None
 
     # No data should reach sink
     snk.received.clear()
@@ -249,7 +249,7 @@ def test_replace_output_port_to_graph_output():
 
     edges = list(graph._edges.values())
     assert len(edges) == 1
-    assert edges[0].valid is True
+    assert edges[0] is not None
 
 
 def test_replacing_an_output_does_not_make_edges_whose_key_names_no_port_or_value():
@@ -297,7 +297,7 @@ def test_replace_input_port_preserves_compatible_edge():
 
     edges = list(graph._edges.values())
     assert len(edges) == 1
-    assert edges[0].valid is True
+    assert edges[0] is not None
 
 
 def test_replace_input_port_invalidates_incompatible_edge():
@@ -313,7 +313,7 @@ def test_replace_input_port_invalidates_incompatible_edge():
 
     edges = list(graph._edges.values())
     assert len(edges) == 1
-    assert edges[0].valid is False
+    assert edges[0] is None
 
     snk.received.clear()
     src.send(np.array([1.0], dtype=np.float32))
@@ -335,7 +335,7 @@ def test_replace_input_port_sub_value_edge():
     # Edge should be valid
     edges = list(graph._edges.values())
     assert len(edges) == 1
-    assert edges[0].valid is True
+    assert edges[0] is not None
 
     # Sub-value receive stores value at index 0
     src.send(np.array([3.0], dtype=np.float32))
@@ -366,7 +366,7 @@ def test_replace_input_port_leaves_an_edge_whose_source_is_gone_invalid():
     new_in = StaticTypeInputPort("in", [f32])
     replace_node_input_port(snk, snk._input, new_in, snk._on_input)
 
-    assert [edge.valid for edge in graph._edges.values()] == [True, False]
+    assert [edge is not None for edge in graph._edges.values()] == [True, False]
 
 
 def test_a_replaced_port_makes_an_invalid_edge_only_where_no_edge_joins_the_ports():
@@ -379,14 +379,14 @@ def test_a_replaced_port_makes_an_invalid_edge_only_where_no_edge_joins_the_port
 
     replace_node_input_port(snk, snk._input, new_in, snk._on_input)
 
-    assert [edge.valid for edge in graph._edges.values()] == [True, False]
+    assert [edge is not None for edge in graph._edges.values()] == [True, False]
     src.send(np.array([2.0], dtype=np.float32))
     assert float(new_in.values_store[0][0]) == 2.0 and new_in.values_store[1] is None
 
     new_out = StaticTypeOutputPort("out", [f32])
     replace_node_output_port(src, src._output, new_out)
 
-    assert [edge.valid for edge in graph._edges.values()] == [True, False]
+    assert [edge is not None for edge in graph._edges.values()] == [True, False]
     new_out.dispatch([np.array([3.0], dtype=np.float32)])
     assert float(new_in.values_store[0][0]) == 3.0 and new_in.values_store[1] is None
 
@@ -482,7 +482,7 @@ def test_an_edge_at_a_port_that_goes_keeps_its_record_and_delivers_again_when_it
     remove_node_input_port(other, "in")
     src.send(np.array([1.0], dtype=np.float32))
 
-    assert [edge.valid for edge in graph._edges.values()] == [True, False, True]
+    assert [edge is not None for edge in graph._edges.values()] == [True, False, True]
     assert len(snk.received) == 1 and other.received == []
 
     add_node_input_port(other, port)
@@ -490,7 +490,7 @@ def test_an_edge_at_a_port_that_goes_keeps_its_record_and_delivers_again_when_it
     # The record in its place, and the edge passed its source's latest values
     # on; nothing was written
     assert list(graph.get_edges()) == edges
-    assert [edge.valid for edge in graph._edges.values()] == [True, True, True]
+    assert [edge is not None for edge in graph._edges.values()] == [True, True, True]
     assert len(other.received) == 1 and float(other.received[0][0][0]) == 1.0
     assert persist.edge_writes == 0
 
@@ -511,7 +511,7 @@ def test_an_invalid_edge_stays_invalid_while_it_cannot_deliver():
     remove_node_output_port(src, "out")
     add_node_output_port(src, out_port)
 
-    assert [edge.valid for edge in graph._edges.values()] == [False, False, False]
+    assert [edge is not None for edge in graph._edges.values()] == [False, False, False]
 
 
 def test_an_edge_that_delivers_again_is_called_as_one_connected_at_that_moment():
@@ -592,14 +592,14 @@ def test_a_port_that_goes_and_comes_takes_back_its_flags_and_its_edges():
     # The port goes (its edge waits, its flags are kept) and a port of that name comes
     remove_node_input_port(snk, "in")
     assert "in" not in snk.inputs
-    assert [edge.valid for edge in graph._edges.values()] == [False]
+    assert [edge is not None for edge in graph._edges.values()] == [False]
     assert graph.missing_input_flags.get("snk") == {"in": [True, False]}
     back = StaticTypeInputPort("in", [f32, f32])
     add_node_input_port(snk, back)
 
     assert back.dispatch_flags == [True, False]
     assert graph.missing_input_flags.get("snk") is None
-    assert [edge.valid for edge in graph._edges.values()] == [True]
+    assert [edge is not None for edge in graph._edges.values()] == [True]
     assert float(back.values_store[0][0]) == 4.0
     assert persist.edge_writes == 0
 
@@ -634,11 +634,11 @@ def test_a_nodes_output_port_goes_and_comes_with_its_edges():
 
     remove_node_output_port(src, "out")
     assert "out" not in src.outputs
-    assert [edge.valid for edge in graph._edges.values()] == [False]
+    assert [edge is not None for edge in graph._edges.values()] == [False]
     back = StaticTypeOutputPort("out", [f32])
     add_node_output_port(src, back)
 
-    assert [edge.valid for edge in graph._edges.values()] == [True]
+    assert [edge is not None for edge in graph._edges.values()] == [True]
     back.dispatch([np.array([5.0], dtype=np.float32)])
     assert len(snk.received) == 1
     assert persist.edge_writes == 0
@@ -840,7 +840,7 @@ def test_an_invalid_edge_into_a_value_of_an_output_of_the_graph_stays_invalid():
     remove_node_output_port(src, "out")
     add_node_output_port(src, src._output)
 
-    assert [edge.valid for edge in graph._edges.values()] == [False]
+    assert [edge is not None for edge in graph._edges.values()] == [False]
 
 
 def test_a_port_of_the_graph_that_is_removed_takes_its_edges_and_can_be_connected_again():
@@ -887,7 +887,7 @@ def test_reconnecting_the_edges_of_an_output_goes_through_all_of_them_whatever_a
     add_node_output_port(src, src._output)
 
     assert list(graph.get_edges()) == [("src.out", "second.in"), ("src.out", "third.in")]
-    assert [edge.valid for edge in graph._edges.values()] == [True, True]
+    assert [edge is not None for edge in graph._edges.values()] == [True, True]
 
 
 def test_an_edge_into_a_value_a_port_gets_when_it_widens_delivers():
@@ -901,7 +901,7 @@ def test_an_edge_into_a_value_a_port_gets_when_it_widens_delivers():
     wider = StaticTypeInputPort("in", [f32, f32])
     replace_node_input_port(snk, snk._input, wider, snk._on_input)
 
-    assert [edge.valid for edge in graph._edges.values()] == [True]
+    assert [edge is not None for edge in graph._edges.values()] == [True]
     src.send(np.array([2.0], dtype=np.float32))
     assert float(wider.values_store[1][0]) == 2.0
 
@@ -1126,3 +1126,37 @@ def test_a_key_kept_at_a_value_the_port_has_finds_its_edge_once():
 
         assert list(graph.get_edges()) == []
 
+
+def test_a_property_group_sets_its_properties_together_once_each_has_a_value():
+    """A group waits until each of its keys has a value, sets them when a
+    value of a dispatching key arrives, and hands over a dict of its own."""
+
+    class Grouped(BaseNode):
+        PROPERTIES = {
+            key: {"description": "", "data_type": "f64", "default_value": 0.0}
+            for key in ("a", "b", "c")
+        }
+
+        def __init__(self, name):
+            super().__init__(name, "Grouped")
+            self.seen = []
+
+        def set_properties(self, properties):
+            self.seen.append(properties)
+
+    def one(value):
+        return [np.array([value])]
+
+    node = Grouped("Grouped_1")
+    node.set_property_groups([{"keys": ["a", "b"], "dispatch_flags": [True, False]}])
+
+    node._on_single_property("a", one(1.0))  # b has no value yet
+    node._on_single_property("b", one(2.0))  # b does not dispatch
+    assert node.seen == []
+    node._on_single_property("a", one(3.0))
+    assert node.seen == [{"a": 3.0, "b": 2.0}]
+    node._on_single_property("b", one(4.0))
+    node._on_single_property("a", one(5.0))
+    assert node.seen == [{"a": 3.0, "b": 2.0}, {"a": 5.0, "b": 4.0}]
+    node._on_single_property("c", one(6.0))  # in no group: set at once
+    assert node.seen[2] == {"c": 6.0}
