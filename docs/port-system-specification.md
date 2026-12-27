@@ -135,6 +135,22 @@ graph.connect_nodes("a", "out", "mix", "in.0")   # a's latest values fill in.0
 b.send(...)                               # mix fires with a's and b's values
 ```
 
+To take one source out while the others go on, connect a `Zeros` node in
+its place (its `dispatch` from the same trigger as the source). It sends
+`np.zeros((rows, *shape))` as a read-only broadcast view of one shared zero
+row (`nonoha_core.shared_zeros`): stride 0 along the batch, so any number of
+rows costs no memory and nothing is allocated per dispatch. A node that sums
+its inputs can skip such a value (`is_shared_zeros(value)`, O(1)); adding it
+as any array gives the same result. The batch length is kept (rows = the
+batch length of `dispatch`), since it may carry meaning (the samples of an
+audio block): a single row broadcast later would lose it.
+
+```python
+z = shared_zeros(PortValueType(DataType.Float32, (2,)), 2400)  # (2400, 2), stride 0
+is_shared_zeros(z)                     # True
+is_shared_zeros(np.zeros((2400, 2)))   # False: zeros made by a node itself
+```
+
 ## Batch Dimension Concept
 
 ### Understanding the Batch Dimension

@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, ClassVar
 import numpy as np
 import logging
 import json
@@ -7,7 +7,8 @@ from nonoha_core.port import (
     StaticTypeInputPort,
     StaticTypeOutputPort,
 )
-from nonoha_core.node import BaseNode, NodeDoc, replace_node_input_port, replace_node_output_port
+from nonoha_core.node import BaseNode, NodeDoc, PropertyDescription, replace_node_input_port, replace_node_output_port
+from nonoha_core.shared_zeros import shared_zeros
 from nonoha_core.data_type import (
     DataType,
     PortValueType,
@@ -1169,6 +1170,73 @@ class FullLikeNode(BaseNode):
         out = np.empty_like(values[0])
         out[...] = self._fill_value_ready
         self._output_out.dispatch([out])
+
+
+class ZerosNode(BaseNode):
+    # <https://numpy.org/doc/stable/reference/generated/numpy.zeros.html>
+    @classmethod
+    def describe(cls, properties=None):
+        return NodeDoc(
+            description=(
+                "Zeros of the configured type and shape, one row per value of "
+                "dispatch (e.g. one frame per sample time of a block clock). "
+                "The zeros are shared and read-only: no memory per dispatch, "
+                "and a node that sums its inputs can skip them."
+            ),
+            category="Value",
+            inputs={"dispatch": "Any value; its batch length is the number of rows"},
+            outputs={"zeros": "Zeros of shape (rows, *shape)"},
+        )
+
+    PROPERTIES: ClassVar[dict[str, PropertyDescription]] = {
+        "value_type": {
+            "description": "Data type and shape of one row (e.g. 'f32[2]')",
+            "data_type": "str",
+            "default_value": "f32",
+        },
+    }
+
+    def __init__(self, name: str):
+        super().__init__(name, "Zeros")
+
+        value_type = name_to_port_value_type(str(self.properties["value_type"]))
+
+        input_dispatch = StaticTypeInputPort("dispatch", [PortValueType(DataType.Any)])
+        input_dispatch.subscribe(id(self), self._on_input_dispatch)
+        output_zeros = StaticTypeOutputPort("zeros", [value_type])
+
+        self._value_type = value_type
+        self._input_dispatch = input_dispatch
+        self._output_zeros = output_zeros
+
+        self.inputs[input_dispatch.name] = input_dispatch
+        self.outputs[output_zeros.name] = output_zeros
+
+    def set_properties(self, properties: dict[str, PropertyDataType]):
+        value_type = self._value_type
+        if "value_type" in properties:
+            value_type_str = properties["value_type"]
+            if not isinstance(value_type_str, str):
+                raise ValueError("value_type must be a string")
+            value_type = name_to_port_value_type(value_type_str)
+            shared_zeros(value_type, 0)  # refuses a type zeros are not defined for
+
+        if value_type != self._value_type:
+            new_output_zeros = StaticTypeOutputPort("zeros", [value_type])
+            replace_node_output_port(self, self._output_zeros, new_output_zeros)
+            self._output_zeros = new_output_zeros
+
+        self._value_type = value_type
+        self.properties["value_type"] = value_type.name
+
+        if self.parent_graph is not None:
+            self.parent_graph.notify_node_updated(self)
+
+    def _on_input_dispatch(self, values: list[PortValue]):
+        count = len(values[0])
+        if count == 0:
+            return
+        self._output_zeros.dispatch([shared_zeros(self._value_type, count)])
 
 
 # class RealNumberRangeNode(BaseNode):

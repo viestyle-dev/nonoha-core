@@ -132,6 +132,7 @@ def register_nodes(registry: NodeRegistry):
     registry.register_node("ValuesGetLast", value_nodes.ValuesGetLastNode)
     registry.register_node("AsType", value_nodes.AsTypeNode)
     registry.register_node("FullLike", value_nodes.FullLikeNode)
+    registry.register_node("Zeros", value_nodes.ZerosNode)
 
     # Logic Functions
     registry.register_node("Equal", logic_function_nodes.EqualNode)
