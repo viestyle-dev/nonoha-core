@@ -21,15 +21,26 @@ from nonoha_core.data_type import (
     data_type_to_numpy_dtype,
 )
 
-# (dtype, shape of one row) -> the read-only zero row the views look at
+# (dtype, shape of one row) -> the read-only zero row the views look at. Rows
+# are never dropped, so their ids stay theirs: _ROW_IDS tells a row by identity.
 _ROWS: dict[tuple[np.dtype, tuple[int, ...]], np.ndarray] = {}
-# (dtype, shape of one row) -> the view made last: a sender of one length every
-# dispatch (an audio block) gets the same array, nothing made per dispatch
-_LAST_VIEWS: dict[tuple[np.dtype, tuple[int, ...]], np.ndarray] = {}
+_ROW_IDS: set[int] = set()
+# The type's name (its data type and the shape of one row, e.g. "f32[2]") ->
+# the view made last: a sender of one length every dispatch (an audio block)
+# gets the same array, nothing made per dispatch. Looked up before anything
+# else, by the name (a str keeps its hash), so the call of every block costs
+# one lookup.
+_LAST_VIEWS: dict[str, np.ndarray] = {}
+# ids of the views in _LAST_VIEWS (alive while there, so their ids stay theirs):
+# the value of every block is told by its own id, before looking at its base
+_LAST_VIEW_IDS: set[int] = set()
 
 
 def shared_zeros(value_type: PortValueType, count: int) -> np.ndarray:
     """Zeros of shape ``(count, *value_type.shape)``: a read-only view of one shared row."""
+    view = _LAST_VIEWS.get(value_type.name)
+    if view is not None and len(view) == count:
+        return view
     dtype = data_type_to_numpy_dtype(value_type.data_type)
     if dtype is None or not (
         value_type.data_type in NUMBER_DATA_TYPES or value_type.data_type == DataType.Bool
@@ -38,20 +49,21 @@ def shared_zeros(value_type: PortValueType, count: int) -> np.ndarray:
     if any(d < 0 for d in value_type.shape):
         raise ValueError(f"Zeros need a fixed shape: {value_type.name}")
     key = (dtype, value_type.shape)
-    view = _LAST_VIEWS.get(key)
-    if view is not None and len(view) == count:
-        return view
     row = _ROWS.get(key)
     if row is None:
         row = np.zeros(value_type.shape, dtype=dtype)
         row.setflags(write=False)
         _ROWS[key] = row
+        _ROW_IDS.add(id(row))
     view = np.broadcast_to(row, (count, *value_type.shape))
-    _LAST_VIEWS[key] = view
+    replaced = _LAST_VIEWS.get(value_type.name)
+    if replaced is not None:
+        _LAST_VIEW_IDS.discard(id(replaced))
+    _LAST_VIEWS[value_type.name] = view
+    _LAST_VIEW_IDS.add(id(view))
     return view
 
 
 def is_shared_zeros(value: np.ndarray) -> bool:
     """Whether ``value`` is a view of a shared zero row (made by ``shared_zeros``)."""
-    base = value.base
-    return base is not None and _ROWS.get((value.dtype, value.shape[1:])) is base
+    return id(value) in _LAST_VIEW_IDS or id(value.base) in _ROW_IDS

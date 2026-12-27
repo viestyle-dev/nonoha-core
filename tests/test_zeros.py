@@ -115,3 +115,13 @@ def test_own_zeros_and_slices_are_told_apart():
     assert not is_shared_zeros(np.zeros((5, 2), np.float32))  # zeros a node makes itself
     assert is_shared_zeros(shared_zeros(vt, 5)[:3])  # a slice still looks at the shared row
     assert not is_shared_zeros(shared_zeros(PortValueType(DataType.Float64, (2,)), 5).astype(np.float32))
+
+
+def test_zeros_of_lengths_that_take_turns_are_all_told_as_shared():
+    """Only the last view per type is kept for reuse; an earlier length's view is still shared zeros."""
+    vtype = PortValueType(DataType.Float32, (3,))
+    short, long_ = shared_zeros(vtype, 4), shared_zeros(vtype, 9)
+    assert is_shared_zeros(short) and is_shared_zeros(long_)
+    assert shared_zeros(vtype, 4) is not short  # a new view for the length that came back
+    assert is_shared_zeros(short) and is_shared_zeros(shared_zeros(vtype, 4))
+    assert not is_shared_zeros(np.zeros((4, 3), np.float32))
