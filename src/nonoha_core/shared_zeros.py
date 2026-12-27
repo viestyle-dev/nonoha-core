@@ -23,6 +23,9 @@ from nonoha_core.data_type import (
 
 # (dtype, shape of one row) -> the read-only zero row the views look at
 _ROWS: dict[tuple[np.dtype, tuple[int, ...]], np.ndarray] = {}
+# (dtype, shape of one row) -> the view made last: a sender of one length every
+# dispatch (an audio block) gets the same array, nothing made per dispatch
+_LAST_VIEWS: dict[tuple[np.dtype, tuple[int, ...]], np.ndarray] = {}
 
 
 def shared_zeros(value_type: PortValueType, count: int) -> np.ndarray:
@@ -35,12 +38,17 @@ def shared_zeros(value_type: PortValueType, count: int) -> np.ndarray:
     if any(d < 0 for d in value_type.shape):
         raise ValueError(f"Zeros need a fixed shape: {value_type.name}")
     key = (dtype, value_type.shape)
+    view = _LAST_VIEWS.get(key)
+    if view is not None and len(view) == count:
+        return view
     row = _ROWS.get(key)
     if row is None:
         row = np.zeros(value_type.shape, dtype=dtype)
         row.setflags(write=False)
         _ROWS[key] = row
-    return np.broadcast_to(row, (count, *value_type.shape))
+    view = np.broadcast_to(row, (count, *value_type.shape))
+    _LAST_VIEWS[key] = view
+    return view
 
 
 def is_shared_zeros(value: np.ndarray) -> bool:

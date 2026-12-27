@@ -61,6 +61,17 @@ def test_zeros_of_any_length_look_at_the_same_row():
     assert is_shared_zeros(a) and is_shared_zeros(b)
 
 
+def test_zeros_of_one_length_are_the_same_array_every_dispatch():
+    node = ZerosNode("z")
+    node.set_properties({"value_type": "f32[2]"})
+    out = _capture(node)
+
+    for _ in range(3):
+        node.inputs["dispatch"].dispatch([_times(2400)])
+
+    assert out[0][0] is out[1][0] is out[2][0]  # nothing made per dispatch
+
+
 def test_zeros_cannot_be_written():
     z = shared_zeros(PortValueType(DataType.Float32, (2,)), 4)
     with pytest.raises(ValueError):
