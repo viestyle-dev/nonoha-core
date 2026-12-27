@@ -1184,6 +1184,13 @@ def _zeros_dtype(value_type: PortValueType) -> np.dtype:
     return np.dtype(dtype)
 
 
+def _zero_row(value_type: PortValueType) -> np.ndarray:
+    """One read-only row of zeros of ``value_type``, shape (1, *shape)."""
+    row = np.zeros((1, *value_type.shape), _zeros_dtype(value_type))
+    row.setflags(write=False)
+    return row
+
+
 class ZerosNode(BaseNode):
     # <https://numpy.org/doc/stable/reference/generated/numpy.zeros.html>
     @classmethod
@@ -1192,8 +1199,9 @@ class ZerosNode(BaseNode):
             description=(
                 "Zeros of the configured type and shape, one row per value of "
                 "dispatch (e.g. one frame per sample time of a block clock). "
-                "The node keeps its zeros (read-only) and sends the same array "
-                "while the number of rows stays."
+                "The value is one zero row shown as every row (np.broadcast_to, "
+                "stride 0, read-only): it holds one row whatever the number of "
+                "rows, and the same value is sent while that number stays."
             ),
             category="Value",
             inputs={"dispatch": "Any value; its batch length is the number of rows"},
@@ -1218,10 +1226,11 @@ class ZerosNode(BaseNode):
         output_zeros = StaticTypeOutputPort("zeros", [value_type])
 
         self._value_type = value_type
-        self._dtype = _zeros_dtype(value_type)
-        # The zeros sent last (read-only), sent again while the number of rows
-        # stays: nothing is made per dispatch.
-        self._zeros: np.ndarray = np.zeros((0, *value_type.shape), self._dtype)
+        # One zero row; every value sent is a read-only view of it with stride 0
+        # along the rows, so the memory is one row whatever the number of rows.
+        self._row = _zero_row(value_type)
+        # The value sent last, sent again while the number of rows stays.
+        self._zeros: np.ndarray = np.broadcast_to(self._row, (0, *value_type.shape))
         self._input_dispatch = input_dispatch
         self._output_zeros = output_zeros
 
@@ -1237,8 +1246,8 @@ class ZerosNode(BaseNode):
             value_type = name_to_port_value_type(value_type_str)
 
         if value_type != self._value_type:
-            self._dtype = _zeros_dtype(value_type)
-            self._zeros = np.zeros((0, *value_type.shape), self._dtype)
+            self._row = _zero_row(value_type)
+            self._zeros = np.broadcast_to(self._row, (0, *value_type.shape))
             new_output_zeros = StaticTypeOutputPort("zeros", [value_type])
             replace_node_output_port(self, self._output_zeros, new_output_zeros)
             self._output_zeros = new_output_zeros
@@ -1255,9 +1264,7 @@ class ZerosNode(BaseNode):
             return
         zeros = self._zeros
         if len(zeros) != count:
-            zeros = np.zeros((count, *self._value_type.shape), self._dtype)
-            zeros.setflags(write=False)
-            self._zeros = zeros
+            zeros = self._zeros = np.broadcast_to(self._row, (count, *self._value_type.shape))
         self._output_zeros.dispatch([zeros])
 
 

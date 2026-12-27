@@ -136,3 +136,28 @@ def test_zeros_of_bool_are_false():
 
     z = out[0][0]
     assert z.shape == (2, 3) and z.dtype == np.bool_ and not z.any()
+
+
+def test_zeros_hold_one_row_whatever_the_number_of_rows():
+    node = ZerosNode("z")
+    node.set_properties({"value_type": "f32[2]"})
+    out = _capture(node)
+
+    node.inputs["dispatch"].dispatch([_times(2400)])
+    node.inputs["dispatch"].dispatch([_times(7)])
+
+    for (z,) in out:
+        assert z.strides[0] == 0  # every row is the same row
+        assert np.shares_memory(z, out[0][0])  # one zero row for every length
+    assert out[0][0].base is not None and out[0][0].base.nbytes <= 2 * 4
+
+
+def test_a_scalar_type_holds_one_value_whatever_the_number_of_rows():
+    node = ZerosNode("z")
+    node.set_properties({"value_type": "f64"})
+    out = _capture(node)
+
+    node.inputs["dispatch"].dispatch([_times(1000)])
+
+    z = out[0][0]
+    assert z.shape == (1000,) and z.strides == (0,) and not z.any()

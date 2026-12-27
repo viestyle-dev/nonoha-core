@@ -137,11 +137,13 @@ b.send(...)                               # mix fires with a's and b's values
 
 To take one source out while the others go on, connect a `Zeros` node in
 its place (its `dispatch` from the same trigger as the source). It sends
-`np.zeros((rows, *shape))`, rows being the batch length of `dispatch`
-(it may carry meaning, as the samples of an audio block do). The node keeps
-the zeros it sent last, read-only, and sends the same array while the
-number of rows stays, so nothing is made per dispatch. A node that sums its
-inputs adds it as any array.
+zeros of shape `(rows, *shape)`, rows being the batch length of `dispatch`
+(it may carry meaning, as the samples of an audio block do). The value is
+one zero row shown as every row (`np.broadcast_to`, stride 0 along the
+batch, read-only): it holds one row whatever the number of rows, and the
+same value is sent while that number stays, so nothing is made per
+dispatch. A node that sums its inputs may add it as any array, or skip a
+value whose batch stride is 0 and whose one row is zero.
 
 ## Batch Dimension Concept
 
