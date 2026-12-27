@@ -747,7 +747,8 @@ def test_each_kind_of_edge_is_made_and_removed_with_its_own_function():
     src.send(np.array([4.0], dtype=np.float32))
 
     assert list(graph.get_edges()) == [] and len(out) == 1
-    assert [float(v[0]) for v in snk._input.values_store] == [2.0, 1.0]
+    # (A slot no edge delivers into is back to "not yet received")
+    assert snk._input.values_store == [None, None] and snk._input.current_values is None
     assert persist.edge_writes == 6
 
 

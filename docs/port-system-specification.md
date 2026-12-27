@@ -112,6 +112,29 @@ So a receiver may be given values it was given before (the edge to it was
 made again, its graph was started again): it takes them as the same fact,
 not as a new one.
 
+### An End That No Edge Delivers Into
+
+When the last edge into a value slot of a node's input port stops
+delivering (it is disconnected, its source node is removed, or its source
+port goes away), the slot is back to "not yet received": the port forgets
+the value the edge left there (it was valid during its dispatch only) and
+waits for the slot again before it fires. The port's latest values
+(`current_values`) go too, so a node that reads them on its own trigger
+(`ValuesLatch`, `ValuesDelay`, `ValuesGate`, `Compose`, the inspector) finds
+nothing until the port fires again. The same holds for an edge into the
+whole port. An edge made again passes its source's latest values on, so the
+slot is filled at once. An output port of the graph keeps its latest values
+(what clients read), and a port that was replaced holds nothing from the
+old edges.
+
+```python
+mix.dispatch_flags = [False, True]        # a -> in.0, b -> in.1
+graph.disconnect_nodes("a", "out", "mix", "in.0")
+b.send(...)                               # mix does not fire: in.0 is not received
+graph.connect_nodes("a", "out", "mix", "in.0")   # a's latest values fill in.0
+b.send(...)                               # mix fires with a's and b's values
+```
+
 ## Batch Dimension Concept
 
 ### Understanding the Batch Dimension

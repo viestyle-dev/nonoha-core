@@ -139,12 +139,31 @@ class StaticTypeInputPort(StaticTypePort):
 
         self.dispatch_flags: list[bool] = [False] * len(value_type_list)
         self.values_store: list[PortValue | None] = [None] * len(value_type_list)
-        # Number of slots still None. A slot transitions None -> ndarray at
-        # most once and never back (None is only the "not yet received"
-        # sentinel; dispatching None as a value is outside the PortValue
-        # contract), so "all slots filled" is tracked incrementally instead
-        # of rescanning values_store on every receive.
+        # Number of slots still None. None is only the "not yet received"
+        # sentinel (dispatching None as a value is outside the PortValue
+        # contract): a slot becomes an ndarray when a value arrives, and goes
+        # back to None only when no edge delivers into it any more
+        # (forget_value). Both keep the count, so "all slots filled" is
+        # tracked incrementally instead of rescanning values_store on every
+        # receive.
         self._pending = len(value_type_list)
+
+    def forget_value(self, index: int):
+        """No edge delivers into slot ``index`` any more: the slot is back to
+        "not yet received", so the port waits for it again. The value left
+        there was valid during its dispatch only (a sender may reuse its
+        buffer), so it is not kept. The port's latest values go too: a reader
+        of ``current_values`` sees nothing until the port fires again."""
+        store = self.values_store
+        if store[index] is not None:
+            store[index] = None
+            self._pending += 1
+        self._current_values = None
+
+    def forget_values(self):
+        """No edge delivers into the whole port any more: its latest values
+        (the sender's, valid during their dispatch only) are not kept."""
+        self._current_values = None
 
     def receive_value_with_index(self, index: int, values: list[PortValue]):
         store = self.values_store
