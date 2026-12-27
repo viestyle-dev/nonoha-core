@@ -8,8 +8,8 @@ from nonoha_core.port import (
     StaticTypeOutputPort,
 )
 from nonoha_core.node import BaseNode, NodeDoc, PropertyDescription, replace_node_input_port, replace_node_output_port
-from nonoha_core.shared_zeros import shared_zeros
 from nonoha_core.data_type import (
+    NUMBER_DATA_TYPES,
     DataType,
     PortValueType,
     PropertyDataType,
@@ -1172,6 +1172,18 @@ class FullLikeNode(BaseNode):
         self._output_out.dispatch([out])
 
 
+def _zeros_dtype(value_type: PortValueType) -> np.dtype:
+    """The numpy dtype of zeros of ``value_type``; refuses a type zeros are not defined for."""
+    dtype = data_type_to_numpy_dtype(value_type.data_type)
+    if dtype is None or not (
+        value_type.data_type in NUMBER_DATA_TYPES or value_type.data_type == DataType.Bool
+    ):
+        raise ValueError(f"Zeros are defined for numbers and bool, not {value_type.name}")
+    if any(d < 0 for d in value_type.shape):
+        raise ValueError(f"Zeros need a fixed shape: {value_type.name}")
+    return np.dtype(dtype)
+
+
 class ZerosNode(BaseNode):
     # <https://numpy.org/doc/stable/reference/generated/numpy.zeros.html>
     @classmethod
@@ -1180,8 +1192,8 @@ class ZerosNode(BaseNode):
             description=(
                 "Zeros of the configured type and shape, one row per value of "
                 "dispatch (e.g. one frame per sample time of a block clock). "
-                "The zeros are shared and read-only: no memory per dispatch, "
-                "and a node that sums its inputs can skip them."
+                "The node keeps its zeros (read-only) and sends the same array "
+                "while the number of rows stays."
             ),
             category="Value",
             inputs={"dispatch": "Any value; its batch length is the number of rows"},
@@ -1206,6 +1218,10 @@ class ZerosNode(BaseNode):
         output_zeros = StaticTypeOutputPort("zeros", [value_type])
 
         self._value_type = value_type
+        self._dtype = _zeros_dtype(value_type)
+        # The zeros sent last (read-only), sent again while the number of rows
+        # stays: nothing is made per dispatch.
+        self._zeros: np.ndarray = np.zeros((0, *value_type.shape), self._dtype)
         self._input_dispatch = input_dispatch
         self._output_zeros = output_zeros
 
@@ -1219,9 +1235,10 @@ class ZerosNode(BaseNode):
             if not isinstance(value_type_str, str):
                 raise ValueError("value_type must be a string")
             value_type = name_to_port_value_type(value_type_str)
-            shared_zeros(value_type, 0)  # refuses a type zeros are not defined for
 
         if value_type != self._value_type:
+            self._dtype = _zeros_dtype(value_type)
+            self._zeros = np.zeros((0, *value_type.shape), self._dtype)
             new_output_zeros = StaticTypeOutputPort("zeros", [value_type])
             replace_node_output_port(self, self._output_zeros, new_output_zeros)
             self._output_zeros = new_output_zeros
@@ -1236,7 +1253,12 @@ class ZerosNode(BaseNode):
         count = len(values[0])
         if count == 0:
             return
-        self._output_zeros.dispatch([shared_zeros(self._value_type, count)])
+        zeros = self._zeros
+        if len(zeros) != count:
+            zeros = np.zeros((count, *self._value_type.shape), self._dtype)
+            zeros.setflags(write=False)
+            self._zeros = zeros
+        self._output_zeros.dispatch([zeros])
 
 
 # class RealNumberRangeNode(BaseNode):

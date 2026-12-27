@@ -816,10 +816,10 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             target_index[edge_key[1]].remove(edge_key)
             if edge is not None:
                 edge.source.unsubscribe(id(edge.target))
-                self._forget_where_nothing_delivers(edge, edge_key[1])
+                self._reset_unwired_input(edge, edge_key[1])
         return True
 
-    def _forget_where_nothing_delivers(self, edge: PortEdge | SlotEdge, target_key: str):
+    def _reset_unwired_input(self, edge: PortEdge | SlotEdge, target_key: str):
         """``edge`` (into a whole port, or into one value slot of it) stopped
         delivering. When no edge delivers into ``target_key`` any more
         and the end is still that input port of a node, the port forgets what
@@ -938,7 +938,7 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         self._target_port_to_edges[edge_key[1]].remove(edge_key)
         if edge is not None:  # (an invalid edge has no callback)
             edge.source.unsubscribe(id(edge.target))
-            self._forget_where_nothing_delivers(edge, edge_key[1])
+            self._reset_unwired_input(edge, edge_key[1])
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -1057,7 +1057,7 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         self._target_port_to_edges[edge_key[1]].remove(edge_key)
         if edge is not None:
             edge.source.unsubscribe(id(edge.target))
-            self._forget_where_nothing_delivers(edge, edge_key[1])
+            self._reset_unwired_input(edge, edge_key[1])
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -1197,7 +1197,7 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             self._missing_port_keys[node_name].outputs.add(source_key)
             # (The ends stay: they no longer receive from this source)
             for edge, target_key in delivering:
-                self._forget_where_nothing_delivers(edge, target_key)
+                self._reset_unwired_input(edge, target_key)
 
     def restore_wiring_of_node_input(self, node_name: str, port: StaticTypeInputPort):
         """A node's input port came (back): it takes the dispatch flags kept
