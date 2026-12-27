@@ -215,7 +215,7 @@ class TimeStringifyNode(BaseNode):
 
         format_str = self._format_str
 
-        formatted = np.empty(len(time_array), dtype=np.dtypes.StringDType())  # type: ignore
+        formatted = np.empty(len(time_array), dtype=np.dtypes.StringDType())
         try:
             for i, time_secs in enumerate(time_array):
                 dt = datetime.fromtimestamp(time_secs)

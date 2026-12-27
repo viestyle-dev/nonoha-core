@@ -102,7 +102,7 @@ def test_a_dimension_a_frame_cannot_hold_is_strided_or_reported():
     r = reduce_values([wide], ReduceSpec(auto_stride=[0], max_bytes=1 << 20))
     assert r.values[0].shape == (1, 43691) and r.steps == [(3,)]  # 131072 / 2 = 65536 is one too many
     r = reduce_values([wide], ReduceSpec(max_bytes=1 << 20))
-    assert r.values is None and "65535" in r.too_large
+    assert r.values == [] and "65535" in r.too_large
 
 
 def test_too_large_is_reported_without_copying():
@@ -113,7 +113,7 @@ def test_too_large_is_reported_without_copying():
     r = reduce_values([big], ReduceSpec(max_bytes=1024))
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    assert r.values is None and r.nbytes == 20000
+    assert r.values == [] and r.nbytes == 20000
     assert r.too_large == "f32[1x5000]: 20000 bytes, more than max_bytes 1024 even reduced"
     assert peak < 4096  # no copy of the 20 KB value
 

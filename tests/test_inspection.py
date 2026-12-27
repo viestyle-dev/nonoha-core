@@ -48,7 +48,7 @@ def test_reduce_batch_slice_stride_cast():
 
 def test_reduce_too_large_and_odd_types():
     big = np.zeros((1, 5000), np.float32)
-    assert reduce_values([big], ReduceSpec(max_bytes=1024)).values is None
+    assert reduce_values([big], ReduceSpec(max_bytes=1024)).values == []
 
     cplx = np.array([[1 + 1j, 3 + 4j]], np.complex64)
     r = reduce_values([cplx], ReduceSpec(max_bytes=10**6))
@@ -795,3 +795,32 @@ def test_accumulator_slices_before_holding_and_flags_gaps():
     for _ in range(3):
         acc.push([np.zeros((4, 64), np.float32)])  # 12 items into 8
     assert acc.gap and acc.take()[0].shape == (8, 1)
+
+
+# --- a slice that cannot index a value is refused when the request is read ------------
+
+@pytest.mark.parametrize("bad, said", [
+    ([[0, 4, 0]], "step must not be 0"),
+    ([[0, 4, 1, 2]], "each dimension"),
+    ([[0.5, 4]], "each dimension"),
+    (["0:4"], "each dimension"),
+])
+def test_a_slice_that_cannot_index_a_value_is_refused(bad, said):
+    graph, source, clock, inspector, session, sent = make()
+    for batch in ("last", "since"):
+        inspector.handle(session, {"op": "watch", "id": 1, "node": "Source_1", "port": "out", "batch": batch, "slice": bad})
+        error = messages(sent, "error")[-1]
+        assert error["code"] == "bad_request" and error["id"] == 1 and said in error["message"]
+    assert len(messages(sent, "error")) == 2
+    assert not subscribed(source.out) and not messages(sent, "watch_ack") and not session.watches
+
+
+def test_a_refused_slice_does_not_stop_the_other_watches_of_the_port():
+    graph, source, clock, inspector, session, sent = make()
+    op = {"op": "watch", "node": "Source_1", "port": "out", "interval_ms": 50, "batch": "since"}
+    inspector.handle(session, {**op, "id": 1})
+    inspector.handle(session, {**op, "id": 2, "slice": [[0, 4, 0]]})
+    run(inspector, session, clock, sent, 1.0, lambda: source.emit(n=4))
+    assert [m["id"] for m in messages(sent, "error")] == [2]
+    got = [decode_header(f) for f in frames(sent)]
+    assert len(got) >= 10 and all(h["watch_id"] == 1 for h in got)

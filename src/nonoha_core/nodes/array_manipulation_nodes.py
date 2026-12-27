@@ -247,7 +247,7 @@ class ColumnUnstackNode(BaseNode):
             self.parent_graph.notify_properties_changed(self)
 
     def _on_input_in(self, values: list[PortValue]):
-        value_array: np.ndarray = values[0]  # type: ignore
+        value_array: np.ndarray = values[0]
 
         try:
             out = [value_array[:, i] for i in range(value_array.shape[1])]

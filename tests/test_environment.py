@@ -128,7 +128,7 @@ def test_values_must_be_single_line_and_bounded():
 
 
 class _KeyNode(BaseNode):
-    PROPERTIES = {"key_env": {"description": "Variable holding the key", "default_value": "DEMO_KEY"}}
+    PROPERTIES = {"key_env": {"description": "Variable holding the key", "data_type": "str", "default_value": "DEMO_KEY"}}
 
     def __init__(self, name):
         super().__init__(name, "KeyNode")

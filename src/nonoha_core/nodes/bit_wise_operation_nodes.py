@@ -68,7 +68,9 @@ class PackbitsNode(BaseNode):
 
         in_type = name_to_port_value_type(str(self.properties["in_type"]))
         axis = int(self.properties["axis"])
-        bitorder: BitOrder = str(self.properties["bitorder"])
+        bitorder = str(self.properties["bitorder"])
+        if bitorder not in ("big", "little"):
+            raise ValueError(f"bitorder must be 'big' or 'little', got {bitorder!r}")
 
         out_type = self._get_out_type(in_type, axis)
 
@@ -125,7 +127,7 @@ class PackbitsNode(BaseNode):
             v = str(properties["bitorder"])
             if v not in ("big", "little"):
                 raise ValueError(f"bitorder must be 'big' or 'little', got '{v}'")
-            bitorder = v  # type: ignore[assignment]
+            bitorder = v
 
         new_input_in = self._input_in
         if in_type != self._in_type:
@@ -155,7 +157,7 @@ class PackbitsNode(BaseNode):
             self.parent_graph.notify_properties_changed(self)
 
     def _on_input(self, values: list[PortValue]):
-        value_array: np.ndarray = values[0]  # type: ignore
+        value_array: np.ndarray = values[0]
         try:
             out = np.packbits(value_array, axis=self._axis, bitorder=self._bitorder)
         except Exception as e:

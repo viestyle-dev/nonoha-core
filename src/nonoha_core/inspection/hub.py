@@ -12,9 +12,13 @@ credits and budgets each session.
 
 Two kinds of watches:
 
-- ``LatestWatch``: a sample is taken during a dispatch. A watch is ``IDLE``,
-  ``ASKED`` (in its probe's ``pending``: the next dispatch is taken) or
-  ``HELD`` (a sample waits to be sent). The tick before a sample is due it is
+- ``LatestWatch``: a sample is taken during a dispatch. A watch is asked
+  (``asked``: in its probe's ``pending``, the next dispatch is taken), holds
+  what was taken (``held``: the sample with its dispatch count and time, or
+  ``Failed``) until it is sent, or neither. The probe applies the watch's own
+  ``reduce`` to the dispatch and leaves the result in ``held`` (``Taker`` in
+  probe.py; an activity entry is taken the same way, with statistics for a
+  result). The tick before a sample is due it is
   asked, when it can be sent (credit left, budget for a frame like the last);
   when due, what it holds is sent, or dropped when it was taken longer than
   an interval ago. A dispatched value is valid during the dispatch only (the
@@ -43,6 +47,11 @@ tab: nothing is taken or gathered for it meanwhile), ``force_resume`` (end
 the engine-wide lag pause now), ``close``. Sending ``watch`` again for the
 same id, port and reduction only changes its interval.
 
+A ``slice`` that cannot index a value (a dimension that is not null or up to
+three integers or nulls, a step of 0) is refused when the request is read
+(``bad_request``): it never becomes a watch, and the other watches of the
+port go on.
+
 Errors are ``{"t": "error", "id", "code", "message"}``: ``bad_request``, and
 for a watch that sends nothing ``too_large`` (a sample does not fit
 ``max_bytes`` even reduced) or ``encode``; a watch's problem is sent once,
@@ -57,13 +66,13 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from math import exp
-from typing import Any, Callable, ClassVar
+from typing import Any, Callable, final
 
 from ..error_log import ErrorLog
 from ..node import BaseNodeGraph
 from ..port import StaticTypePort
 from .frames import encode_sample
-from .probe import ASKED, HELD, IDLE, Accumulator, Probe, PortRef, describe_values
+from .probe import Accumulator, Failed, Probe, PortRef, describe_values
 from .reduce import FLAG_GAP, Reduced, ReduceSpec, reduce_values
 
 logger = logging.getLogger(__name__)
@@ -163,14 +172,14 @@ class LatestWatch:
     sample_seq: int = 0
     last_size: int = 0  # bytes of the last frame: what the next one is expected to cost
     reported: str | None = None  # the problem last reported, until a frame goes out
-    # Taking a sample (IDLE / ASKED / HELD); the probe fills these during a dispatch
-    state: int = IDLE
-    captured: Reduced | None = None
-    captured_count: int = -1
-    captured_t: float = 0.0
-    captured_error: str | None = None
+    asked: bool = False  # in its probe's ``pending``: the next dispatch is taken
+    # A sample waits to be sent, with the probe's dispatch count and the time it
+    # was taken (never while asked); Failed: taking it failed
+    held: tuple[Reduced, int, float] | Failed | None = None
+    reduce = staticmethod(reduce_values)  # what its probe applies to a dispatch
 
 
+@final
 @dataclass(eq=False)
 class SinceWatch:
     """Every item since the last sample, gathered by an accumulator."""
@@ -191,16 +200,13 @@ class SinceWatch:
 @dataclass(eq=False)
 class ActivityEntry:
     ref: PortRef
-    max_elements: int
+    spec: int  # elements the statistics look at, at most
     probe: Probe
     sent_key: tuple | None = None
-    # Taking statistics (IDLE / ASKED / HELD); the probe fills these during a dispatch
-    state: int = IDLE
-    captured: Any = None  # (type name, shape, stats, last)
-    captured_count: int = -1
-    captured_t: float = 0.0
-    captured_error: str | None = None
-    spec: ClassVar[None] = None  # tells the probe: statistics, not a reduced copy
+    asked: bool = False  # in its probe's ``pending``: the next dispatch is described
+    # (type name, shape, stats, last) of the dispatch last described, with its count and time
+    held: tuple[tuple[Any, Any, Any, Any], int, float] | Failed | None = None
+    reduce = staticmethod(describe_values)  # what its probe applies to a dispatch
 
 
 @dataclass(eq=False)
@@ -423,7 +429,6 @@ class Inspector:
             if wanted.get(pid) != entry.ref:
                 self._release(session.graph_ref, entry)
                 del session.activity[pid]
-        now = self._clock()
         max_elements = self.limits.stats_max_elements
         for pid, ref in wanted.items():
             if pid in session.activity:
@@ -434,11 +439,9 @@ class Inspector:
             current = port.current_values if port is not None else None
             if current is not None:
                 try:
-                    entry.captured = describe_values(current, max_elements)
-                    entry.captured_count = probe.count
-                    entry.captured_t = now
-                except Exception as e:
-                    entry.captured_error = str(e)
+                    entry.held = (describe_values(current, max_elements), probe.count, self._clock())
+                except Exception:
+                    pass  # (no value in the row until a dispatch is taken)
             if not session.client_paused:
                 probe.ask(entry)
             session.activity[pid] = entry
@@ -471,13 +474,14 @@ class Inspector:
             del session.watches[wid]
             self._release(session.graph_ref, old)
         probe, port = self._acquire(session.graph_ref, ref)
+        latest: LatestWatch | None = None
         if since:
             take_spec = ReduceSpec(batch="all", auto_stride=spec.auto_stride, cast=spec.cast, max_bytes=max_bytes)
             watch = SinceWatch(wid, ref, interval, spec, probe, Accumulator(max_bytes, spec.slices), take_spec)
             if not session.client_paused:
                 probe.accumulators.append(watch.accumulator)
         else:
-            watch = LatestWatch(wid, ref, interval, spec, probe)
+            watch = latest = LatestWatch(wid, ref, interval, spec, probe)
         session.watches[wid] = watch
         session.index_watches()
 
@@ -487,8 +491,8 @@ class Inspector:
         if port is None:
             self._send(session, {"t": "gone", "id": wid})
             return
-        if not since and not session.client_paused:
-            self._hold_current(watch, port)
+        if latest is not None and not session.client_paused:
+            self._hold_current(latest, port)
         self._send(session, self._watch_ack(watch, port))
 
     def _unwatch(self, session: Session, wid: int) -> None:
@@ -523,17 +527,14 @@ class Inspector:
         port = port or probe.port
         current = port.current_values if port is not None else None
         if current is None:
+            watch.held = None
             probe.ask(watch)
             return
         probe.forget(watch)  # this value is the sample, not the next dispatch
         try:
-            watch.captured = reduce_values(current, watch.spec)
-            watch.captured_error = None
+            watch.held = (reduce_values(current, watch.spec), probe.count, self._clock())
         except Exception as e:
-            watch.captured_error = str(e)
-        watch.captured_count = probe.count
-        watch.captured_t = self._clock()
-        watch.state = HELD
+            watch.held = Failed(str(e))
 
     # ------------------------------------------------------------------ probes
 
@@ -751,9 +752,7 @@ class Inspector:
         if not session.activity_asked and now >= round_at - period:
             session.activity_asked = True
             for entry in session.activity.values():
-                if entry.state != ASKED:
-                    entry.state = ASKED
-                    entry.probe.pending.append(entry)
+                entry.probe.ask(entry)
         if now < round_at:
             return
         interval = session.activity_interval * self.interval_scale * (2.0 if self.paused else 1.0)
@@ -773,11 +772,11 @@ class Inspector:
             age = None if last_t is None else now - last_t
             # 0: stopped, or no rate yet (see _RATE_TAU_S)
             hz = probe.rate if age is not None and age <= probe.stop_after else 0.0
-            captured = entry.captured
-            if captured is not None:
-                dtype, shape, stats, last = captured
-            else:
+            held = entry.held
+            if held is None or isinstance(held, Failed):
                 dtype = shape = stats = last = None
+            else:
+                dtype, shape, stats, last = held[0]
             # A port that stops dispatching changes the key once (hz 0): the
             # row shows it at once, not at the next full round
             key = (count, dtype, tuple(shape or ()), probe.port is None, hz == 0.0)
@@ -820,29 +819,31 @@ class Inspector:
             due = watch.next_due - half
             if now < due - period or watch.probe.port is None:
                 continue  # not yet, or detached (paused, the port gone)
-            if watch.state == HELD and now >= due:
-                sample = watch.captured
-                if watch.captured_error is not None:
-                    self._report(session, watch, "encode", watch.captured_error)
-                    watch.state, watch.next_due = IDLE, now + 1.0
-                elif now - watch.captured_t > watch.interval * scale + period:
-                    watch.state = IDLE  # taken too long ago to show now: take another
-                elif sample.values is None:
+            held = watch.held
+            if held is None or now < due:
+                pass
+            elif isinstance(held, Failed):
+                self._report(session, watch, "encode", held.why)
+                watch.held, watch.next_due = None, now + 1.0
+            else:
+                sample, taken_count, taken_t = held
+                if now - taken_t > watch.interval * scale + period:
+                    watch.held = None  # taken too long ago to show now: take another
+                elif sample.too_large is not None:
                     self._report(session, watch, "too_large", sample.too_large)
-                    watch.state, watch.next_due = IDLE, now + watch.interval * scale
+                    watch.held, watch.next_due = None, now + watch.interval * scale
                 elif not session.has_credit():
                     return  # the frames sent this tick used it up
                 elif bucket.allows(sample.nbytes) and total.allows(sample.nbytes):
-                    self._emit(session, watch, sample, watch.captured_count, watch.captured_t, now)
-                    watch.state = IDLE
+                    self._emit(session, watch, sample, taken_count, taken_t, now)
+                    watch.held = None
                 else:
                     self._reasons.add("budget")  # waits; smaller frames go on
             if session.closed:
                 return  # a send closed it
-            if watch.state == IDLE and now >= watch.next_due - half - period and session.has_credit():
+            if not watch.asked and watch.held is None and now >= watch.next_due - half - period and session.has_credit():
                 if bucket.allows(watch.last_size):
-                    watch.state = ASKED
-                    watch.probe.pending.append(watch)
+                    watch.probe.ask(watch)
                 else:
                     self._reasons.add("budget")
 
@@ -869,7 +870,7 @@ class Inspector:
                 continue
             finally:
                 self._cpu += time.perf_counter() - t0
-            if sample.values is None:
+            if sample.too_large is not None:
                 accumulator.gap = True  # these items are lost
                 self._report(session, watch, "too_large", sample.too_large)
                 watch.next_due = now + watch.interval * scale

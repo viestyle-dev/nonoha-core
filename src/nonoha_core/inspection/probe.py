@@ -17,18 +17,43 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Protocol, TypeVar
 
 import numpy as np
 
 from ..node import BaseNodeGraph
 from ..port import PortValue, StaticTypePort
-from .reduce import reduce_values, summarize, type_name_of
+from .reduce import summarize, type_name_of
 
-# Where a watch or activity entry is in taking a sample (its ``state``)
-IDLE = 0  # nothing asked, nothing held
-ASKED = 1  # in its probe's ``pending``: the next dispatch is taken
-HELD = 2  # a sample was taken (``captured``), not sent yet
+
+S = TypeVar("S")  # how a taker reduces a dispatch (a ReduceSpec, a number of elements)
+T = TypeVar("T")  # what it holds of it (a Reduced, a description)
+
+
+class Failed:
+    """Taking a dispatch failed: why."""
+
+    __slots__ = ("why",)
+
+    def __init__(self, why: str):
+        self.why = why
+
+
+class Taker(Protocol[S, T]):
+    """What a probe takes a dispatch for (a watch, an activity entry).
+    ``asked``: it is in its probe's ``pending`` (the next dispatch is taken).
+    During that dispatch the probe calls ``reduce(values, spec)`` and leaves in
+    ``held`` the result with the probe's dispatch count and the time, or
+    ``Failed``. ``held`` is None until then, and after the hub used it."""
+
+    asked: bool
+    spec: S
+    held: tuple[T, int, float] | Failed | None
+
+    @staticmethod
+    def reduce(values: list[PortValue], spec: S, /) -> T:
+        """What the probe keeps of a dispatch (a copy: the values are the sender's)."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -88,7 +113,7 @@ class Accumulator:
         self.cap = cap
         self.slices = slices or None
         self.indexes: list[tuple] | None = None  # per slot, when the watch slices
-        self.rings: list[np.ndarray] | None = None
+        self.rings: list[np.ndarray] = []
         self.item_bytes: list[int] = []  # per slot
         self.starts: list[int] = []
         self.lengths: list[int] = []
@@ -123,7 +148,7 @@ class Accumulator:
 
     def push(self, values: list[PortValue]) -> None:
         rings = self.rings
-        if rings is None or len(rings) != len(values):
+        if len(rings) != len(values):
             self._reset(values)
             rings = self.rings
         indexes = self.indexes
@@ -170,10 +195,10 @@ class Accumulator:
         """Bytes of the items held (what a sample of them will cost at most)."""
         return sum(length * size for length, size in zip(self.lengths, self.item_bytes))
 
-    def take(self) -> list[np.ndarray] | None:
+    def take(self) -> list[np.ndarray]:
         rings = self.rings
-        if rings is None or not self.lengths or self.lengths[0] == 0:
-            return None
+        if not self.lengths or self.lengths[0] == 0:
+            return []
         out = []
         for i in range(len(rings)):
             ring, start, length = rings[i], self.starts[i], self.lengths[i]
@@ -226,7 +251,7 @@ class Probe:
         self.refs = 0
         self.accumulators: list[Accumulator] = []
         # Watches and activity entries waiting for the next dispatch
-        self.pending: list[Any] = []
+        self.pending: list[Taker[Any, Any]] = []
         # Seconds spent taking samples since the hub last collected it
         self.cpu = 0.0
         # The hub's clock: when a sample was taken
@@ -240,19 +265,11 @@ class Probe:
             count = self.count
             taken = self.clock()
             for entry in self.pending:
+                entry.asked = False
                 try:
-                    spec = entry.spec
-                    if spec is not None:  # a watch: its reduced, owned copy
-                        entry.captured = reduce_values(values, spec)
-                    else:  # an activity entry: statistics only
-                        entry.captured = describe_values(values, entry.max_elements)
-                    entry.captured_error = None
+                    entry.held = (entry.reduce(values, entry.spec), count, taken)
                 except Exception as e:
-                    entry.captured = None
-                    entry.captured_error = str(e)
-                entry.captured_count = count
-                entry.captured_t = taken
-                entry.state = HELD
+                    entry.held = Failed(str(e))
             self.pending.clear()
             self.cpu += time.perf_counter() - t0
         if self.accumulators:
@@ -263,20 +280,21 @@ class Probe:
                 # A value an accumulator cannot hold: start over rather than
                 # raise into the sender's dispatch
                 for acc in self.accumulators:
-                    acc.rings = None
+                    acc.rings = []
+                    acc.clear()
 
-    def ask(self, entry: Any) -> None:
+    def ask(self, entry: Taker[Any, Any]) -> None:
         """Take a sample for ``entry`` at the next dispatch."""
-        if entry.state != ASKED:
-            entry.state = ASKED
+        if not entry.asked:
+            entry.asked = True
             self.pending.append(entry)
 
-    def forget(self, entry: Any) -> None:
+    def forget(self, entry: Taker[Any, Any]) -> None:
         """Stop taking or holding a sample for ``entry``."""
-        if entry.state == ASKED:
+        if entry.asked:
             self.pending = [e for e in self.pending if e is not entry]
-        entry.state = IDLE
-        entry.captured = None
+            entry.asked = False
+        entry.held = None
 
     def attach(self, port: StaticTypePort) -> bool:
         """Subscribe to ``port``; True when it is a different port than before."""

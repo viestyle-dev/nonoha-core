@@ -159,33 +159,27 @@ class ComposeNode(BaseNode):
 
     def _on_dispatch(self, values_any: list[PortValue]):
         values = [
-            (in_port.current_values[0] if in_port.current_values is not None else None)
-            for in_port in self._in_ports
+            in_port.current_values[0] for in_port in self._in_ports if in_port.current_values is not None
         ]
 
-        if any(value is None for value in values):
+        if len(values) != len(self._in_ports):
             logger.debug(f"{self.name}: Not all inputs received. {values=}")
             return
 
-        self._out_port.dispatch(values)  # type: ignore
+        self._out_port.dispatch(values)
 
     def _on_input(self, values_any: list[Any], index: int):
         current_bit = 1 << index
 
         if self._in_flags_to_flush & current_bit:
             values = [
-                (
-                    in_port.current_values[0]
-                    if in_port.current_values is not None
-                    else None
-                )
-                for in_port in self._in_ports
+                in_port.current_values[0] for in_port in self._in_ports if in_port.current_values is not None
             ]
-            if any(value is None for value in values):
+            if len(values) != len(self._in_ports):
                 logger.debug(f"{self.name}: Not all inputs received")
                 return
             self._in_flags = 0x00
-            self._out_port.dispatch(values)  # type: ignore
+            self._out_port.dispatch(values)
 
 
 class DecomposeNode(BaseNode):

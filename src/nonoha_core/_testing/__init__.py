@@ -6,6 +6,8 @@ nonoha-core is installed and pytest is run. No-op if pytest is not installed.
 Module scope does NOT import pytest (follows numpy._pytesttester pattern).
 """
 
+import numpy as np
+
 
 def _checked_dispatch(original, self, values):
     """Validate that dispatched values have correct batch + shape dimensions."""
@@ -22,7 +24,7 @@ def _checked_dispatch(original, self, values):
                 f"PortValue must be an ndarray; None is reserved for "
                 f"unfilled values_store slots."
             )
-        if hasattr(value, "ndim"):
+        if isinstance(value, np.ndarray):
             actual_ndim = value.ndim - 1
             if actual_ndim != vtype.ndim:
                 raise AssertionError(
@@ -122,8 +124,6 @@ def assert_property_ports_apply(node_registry, skip=()):
 
     ``skip``: node types whose properties cannot be applied in a test.
     """
-    import numpy as np
-
     from nonoha_core.data_type import data_type_to_numpy_dtype
 
     errors = []

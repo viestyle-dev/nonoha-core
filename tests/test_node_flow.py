@@ -137,7 +137,7 @@ def test_a_graph_that_cannot_be_told_is_not_added():
 class ReferNode(BaseNode, GraphReferrer):
     """Node that refers to the graphs its property names (comma-separated)."""
 
-    PROPERTIES = {"to": {"description": "The graphs referred to", "default_value": ""}}
+    PROPERTIES = {"to": {"description": "The graphs referred to", "data_type": "str", "default_value": ""}}
 
     def __init__(self, name: str, order: list[str]):
         super().__init__(name, "Refer")
@@ -168,6 +168,29 @@ def make_referring_flow() -> tuple[BaseNodeFlow, list[str]]:
         node.properties["to"] = to
         flow.add_graph(graph)
     return flow, ended
+
+
+def test_a_graph_referrer_is_one_only_by_inheriting_the_interface():
+    """The interface answers isinstance from the inheritance: register() is refused."""
+
+    class Plain(BaseNode):
+        pass
+
+    assert isinstance(ReferNode("Refer_1", []), GraphReferrer)
+    assert issubclass(ReferNode, GraphReferrer)
+    assert not isinstance(Plain("Plain_1", "Plain"), GraphReferrer)
+    assert not issubclass(Plain, GraphReferrer)
+    with pytest.raises(TypeError, match="inheriting"):
+        GraphReferrer.register(Plain)
+    assert not issubclass(Plain, GraphReferrer)
+
+
+def test_a_graph_referrer_that_leaves_the_method_out_is_not_instantiated():
+    class Unfinished(BaseNode, GraphReferrer):
+        pass
+
+    with pytest.raises(TypeError, match="referenced_graph_names"):
+        Unfinished("Unfinished_1", "Unfinished")  # pyright: ignore[reportAbstractUsage]  the refusal is what is tested
 
 
 def test_find_referrers_names_the_graphs_that_refer_to_a_graph():

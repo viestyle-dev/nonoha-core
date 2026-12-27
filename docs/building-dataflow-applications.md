@@ -164,6 +164,7 @@ Extend `BaseNodeGraph` with your persist type. **Important**: You must implement
 
 ```python
 from nonoha_core import BaseNodeGraph, StaticTypeOutputPort
+from nonoha_core.port import PortValue
 from typing import Optional
 import asyncio
 import json
@@ -174,19 +175,11 @@ class MyNodeGraph(BaseNodeGraph[FileNodeGraphPersist]):
         self._output_buffer = {}
         self._websocket_clients = []
     
-    def _on_output(self, port: StaticTypeOutputPort, values: list):
+    def _on_output(self, port: StaticTypeOutputPort, values: list[PortValue]):
         """Override: Handle output from nodes (required implementation)"""
-        # Buffer the output values for later broadcasting
-        port_name = port.name
-        # Convert numpy arrays to lists for JSON serialization
-        serializable_values = []
-        for value in values:
-            if hasattr(value, 'tolist'):
-                serializable_values.append(value.tolist())
-            else:
-                serializable_values.append(value)
-        
-        self._output_buffer[port_name] = serializable_values
+        # Buffer the output values for later broadcasting.
+        # Every PortValue is an np.ndarray, so tolist() makes it JSON-ready.
+        self._output_buffer[port.name] = [value.tolist() for value in values]
     
     def flush_outputs(self):
         """Override: Send buffered outputs (required implementation)"""
@@ -467,21 +460,20 @@ flowchart LR
 ### Dynamic Port Creation
 
 ```python
+from nonoha_core.node import add_node_input_port
+
 class DynamicNode(BaseNode):
     def add_input(self, port_name: str, port_type: PortValueType):
         """Dynamically add an input port"""
-        self.inputs[port_name] = StaticTypeInputPort(
-            port_name, [port_type]
-        )
-        self.inputs[port_name].subscribe_data_dispatch(
-            self._on_dynamic_input
-        )
-        
-        # Notify persist layer
-        if self.parent_graph:
-            self.parent_graph._persist.add_input_port(
-                self.name, port_name, [port_type]
-            )
+        port = StaticTypeInputPort(port_name, [port_type])
+        port.subscribe_data_dispatch(self._on_dynamic_input)
+
+        # Give the port through the graph: edges kept for it deliver again
+        add_node_input_port(self, port)
+
+        # Let the graph (and its persist layer) save the node's new ports
+        if self.parent_graph is not None:
+            self.parent_graph.notify_node_updated(self)
 ```
 
 ### Custom Properties UI

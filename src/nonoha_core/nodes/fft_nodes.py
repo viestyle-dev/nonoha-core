@@ -524,7 +524,7 @@ class StftNode(BaseNode):
             self.parent_graph.flush_outputs()
 
     def _on_input_window(self, values: list[PortValue]):
-        window_array: np.ndarray = values[0]  # type: ignore
+        window_array: np.ndarray = values[0]
         if len(window_array) == 0:
             return
 
@@ -563,8 +563,8 @@ class StftNode(BaseNode):
             # Compute the framed shape and strides
             new_shape = (num_windows, self._win_size) + other_dims
             new_strides = (
-                buffer_strides[0] * self._hop,  # type: ignore
-                buffer_strides[0],  # type: ignore
+                buffer_strides[0] * self._hop,  # pyright: ignore[reportGeneralTypeIssues]  (numpy's strides type)
+                buffer_strides[0],  # pyright: ignore[reportGeneralTypeIssues]  (numpy's strides type)
             ) + other_strides
 
             # Frame the signal with stride tricks (zero-copy view)

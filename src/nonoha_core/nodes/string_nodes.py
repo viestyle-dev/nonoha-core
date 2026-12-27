@@ -109,7 +109,7 @@ class StringFormatNode(BaseNode):
 
     def _on_input_in(self, values: list[PortValue]):
         batch_size = len(values[0])
-        formatted = np.empty(batch_size, dtype=np.dtypes.StringDType())  # type: ignore
+        formatted = np.empty(batch_size, dtype=np.dtypes.StringDType())
 
         try:
             for i in range(batch_size):

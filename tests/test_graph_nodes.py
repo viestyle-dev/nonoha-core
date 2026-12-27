@@ -789,7 +789,7 @@ def test_an_edge_at_a_port_the_target_lost_waits_and_delivers_again_when_it_is_b
     # The wiring is main's own: it waits, and nothing of main's definition is written
     assert _proxied_inputs(proxy) == set() and proxy.outputs == {}
     assert list(main.get_edges()) == edges
-    assert [edge.valid for edge in main._edges.values()] == [False, False]
+    assert [edge is not None for edge in main._edges.values()] == [False, False]
     send.send(2.0)
 
     value_types = [PortValueType(DataType.Float64)]
@@ -801,7 +801,7 @@ def test_an_edge_at_a_port_the_target_lost_waits_and_delivers_again_when_it_is_b
 
     # Back in place, and each passes its source's latest value on once
     assert list(main.get_edges()) == edges
-    assert [edge.valid for edge in main._edges.values()] == [True, True]
+    assert [edge is not None for edge in main._edges.values()] == [True, True]
     assert received == [2.0]
     target.outputs["out"].dispatch([np.array([9.0])])
     assert keep.kept == [9.0]
@@ -883,7 +883,7 @@ def test_the_proxy_has_the_ports_the_target_has_when_its_graph_is_added():
     flow.add_graph(main)
 
     assert list(proxy.outputs) == ["extra"]
-    assert [(key, edge.valid) for key, edge in main._edges.items()] == [
+    assert [(key, edge is not None) for key, edge in main._edges.items()] == [
         (("Send_1.out", "proxy_1.in"), True),
         (("proxy_1.out", "Keep_1.in"), False),
     ]
@@ -1023,7 +1023,7 @@ def test_a_port_with_other_types_is_made_anew_and_keeps_its_flags():
     assert proxy.inputs["in"].value_type_list == [text]
     assert proxy.inputs["in"].dispatch_flags == [True]
     # The edge from a number does not fit the port: it is kept, and invalid
-    assert [(key, edge.valid) for key, edge in main._edges.items()] == [
+    assert [(key, edge is not None) for key, edge in main._edges.items()] == [
         (("Send_1.out", "proxy_1.in"), False)
     ]
 
@@ -1062,7 +1062,7 @@ def test_a_port_of_the_target_that_comes_back_with_other_types_is_followed():
     target.add_input_port(StaticTypeInputPort("in", [text]))
 
     assert proxy.inputs["in"].value_type_list == [text]
-    assert [edge.valid for edge in main._edges.values()] == [False, True]
+    assert [edge is not None for edge in main._edges.values()] == [False, True]
 
 
 def test_a_port_that_comes_commits_what_it_passed_into_the_proxys_graph():
@@ -1104,7 +1104,7 @@ def test_another_target_with_a_port_the_proxy_lost_gives_its_edges_and_flags_bac
 
     proxy.set_properties({"graph_name": "second"})
 
-    assert [(key, edge.valid) for key, edge in main._edges.items()] == [(("Send_1.out", "proxy_1.a"), True)]
+    assert [(key, edge is not None) for key, edge in main._edges.items()] == [(("Send_1.out", "proxy_1.a"), True)]
     assert proxy.inputs["a"].dispatch_flags == [True]
     assert main.missing_input_flags.get("proxy_1") is None
 

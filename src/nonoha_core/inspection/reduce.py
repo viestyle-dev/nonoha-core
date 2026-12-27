@@ -22,7 +22,7 @@ A sample is fitted to ``max_bytes`` on views, before anything is copied:
 2. still too large: the ``auto_stride`` dimensions of every slot are strided
    by one common step, the smallest with which the total fits and no
    dimension exceeds 65535 (a frame holds dimensions as u16);
-3. still too large: nothing is sent (``values`` is None, ``too_large`` says
+3. still too large: nothing is sent (``values`` is empty, ``too_large`` says
    why).
 
 Then each slot is copied once, straight into the wire's byte order: the copy
@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -105,9 +105,26 @@ def nbytes_of(array: np.ndarray) -> int:
     return int(array.nbytes)
 
 
+def _reject_unusable_slice(entry: Any) -> None:
+    """One dimension of a request's ``slice`` as it arrives: null, or up to
+    three integers or nulls ([start, stop, step], as Python's slice). What
+    cannot index a value is refused here, where the request is read: it never
+    becomes a watch (a step of 0 would fail at every value that arrives)."""
+    if entry is None:
+        return
+    if (
+        not isinstance(entry, list)
+        or len(entry) > 3
+        or any(n is not None and type(n) is not int for n in entry)
+    ):
+        raise ValueError("slice: each dimension is null or [start, stop, step] (integers or null)")
+    if len(entry) == 3 and entry[2] == 0:
+        raise ValueError("slice: step must not be 0")
+
+
 @dataclass
 class ReduceSpec:
-    batch: str | int = "last"  # "last", "all" or a number of trailing items
+    batch: Literal["last", "all"] | int = "last"  # "last", "all" or a number of trailing items
     slices: list[list[int | None] | None] | None = None  # per non-batch dim: [start, stop, step]
     auto_stride: list[int] = field(default_factory=list)  # non-batch dims that may be strided
     cast: str | None = None  # "f32" / "f64"
@@ -122,15 +139,18 @@ class ReduceSpec:
         if cast is not None and cast not in _CASTS:
             raise ValueError(f"cast must be one of {sorted(_CASTS)} or null")
         slices = op.get("slice")
-        if slices is not None and not isinstance(slices, list):
-            raise ValueError("slice must be a list")
+        if slices is not None:
+            if not isinstance(slices, list):
+                raise ValueError("slice must be a list")
+            for entry in slices:
+                _reject_unusable_slice(entry)
         dims = [int(d) for d in op.get("auto_stride", [])]
         return cls(batch=batch, slices=slices, auto_stride=dims, cast=cast, max_bytes=max_bytes)
 
 
 @dataclass
 class Reduced:
-    values: list[np.ndarray] | None  # None: too large to send (see too_large)
+    values: list[np.ndarray]  # empty when too large to send (see too_large)
     types: list[PortValueType]
     steps: list[tuple[int, ...]]  # per slot: the stride of each non-batch dim
     flags: int
@@ -227,7 +247,7 @@ def reduce_values(values: list[np.ndarray], spec: ReduceSpec, owned: bool = Fals
     if total > max_bytes or widest > _DIM_MAX:
         factor, total = _common_stride(slots, spec.auto_stride, total, max_bytes)
         if not factor:
-            return Reduced(None, [], [], flags, int(total), _too_large(values, total, max_bytes))
+            return Reduced([], [], [], flags, int(total), _too_large(values, total, max_bytes))
         if factor > 1:
             flags |= FLAG_REDUCED
 
