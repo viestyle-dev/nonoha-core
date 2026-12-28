@@ -25,7 +25,6 @@ from ..node import BaseNodeGraph
 from ..port import PortValue, StaticTypePort
 from .reduce import summarize, type_name_of
 
-
 S = TypeVar("S")  # how a taker reduces a dispatch (a ReduceSpec, a number of elements)
 T = TypeVar("T")  # what it holds of it (a Reduced, a description)
 
@@ -107,7 +106,7 @@ class Accumulator:
     items were lost (overwritten, or dropped by a reset).
     """
 
-    __slots__ = ("cap", "slices", "indexes", "rings", "item_bytes", "starts", "lengths", "gap")
+    __slots__ = ("cap", "gap", "indexes", "item_bytes", "lengths", "rings", "slices", "starts")
 
     def __init__(self, cap: int, slices: list | None = None):
         self.cap = cap
@@ -229,8 +228,20 @@ class Probe:
     """
 
     __slots__ = (
-        "ref", "port", "count", "last_t", "seen_count", "rate", "rate_weight", "stop_after",
-        "refs", "accumulators", "pending", "cpu", "clock", "_key",
+        "_key",
+        "accumulators",
+        "clock",
+        "count",
+        "cpu",
+        "last_t",
+        "pending",
+        "port",
+        "rate",
+        "rate_weight",
+        "ref",
+        "refs",
+        "seen_count",
+        "stop_after",
     )
 
     def __init__(self, ref: PortRef, clock: Callable[[], float] = time.monotonic):

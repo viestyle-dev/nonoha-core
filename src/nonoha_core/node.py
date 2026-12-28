@@ -255,7 +255,7 @@ class SlotEdge:
     (``index``) of ``target``: only an input port takes its values one by
     one. The edge's callback is on ``source``, keyed by ``id(target)``."""
 
-    __slots__ = ("source", "target", "index")
+    __slots__ = ("index", "source", "target")
 
     def __init__(self, source: StaticTypePort, target: StaticTypeInputPort, index: int):
         self.source = source
@@ -813,10 +813,38 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         target_index = self._target_port_to_edges
         for edge_key in edge_keys:
             edge = edges.pop(edge_key)
+            target_index[edge_key[1]].remove(edge_key)
             if edge is not None:
                 edge.source.unsubscribe(id(edge.target))
-            target_index[edge_key[1]].remove(edge_key)
+                self._reset_unwired_input(edge, edge_key[1])
         return True
+
+    def _reset_unwired_input(self, edge: PortEdge | SlotEdge, target_key: str):
+        """``edge`` (into a whole port, or into one value slot of it) stopped
+        delivering. When no edge delivers into ``target_key`` any more
+        and the end is still that input port of a node, the port forgets what
+        the edge left: a value is valid during its dispatch only, and an end
+        without an edge is "not yet received" (the port waits for it again).
+        An output port of the graph keeps its latest values (what clients
+        read). Called after the edge left the records."""
+        keys = self._target_port_to_edges.get(target_key)
+        if keys:
+            edges = self._edges
+            for key in keys:
+                if edges[key] is not None:
+                    return  # another edge still delivers there
+        node_name, _, port_value_name = target_key.partition(".")
+        node = self._nodes.get(node_name) if node_name else None  # ("" : an output of the graph)
+        if node is None:
+            return
+        port = node.inputs.get(port_value_name.partition(".")[0])
+        if port is None or port is not edge.target:
+            return  # the port was replaced: the new one holds nothing from this edge
+        match edge:
+            case SlotEdge(index=index):
+                port.forget_value(index)
+            case PortEdge():
+                port.forget_values()
 
     def _drop_edges_into(self, target_key: str) -> bool:
         edge_keys = self._target_port_to_edges.pop(target_key, None)
@@ -906,10 +934,11 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
     ):
         edge_key = (f".{input_port_name}", f"{node_name}.{node_port_value_name}")
         edge = self._edges.pop(edge_key)
-        if edge is not None:  # (an invalid edge has no callback)
-            edge.source.unsubscribe(id(edge.target))
         self._source_port_to_edges[edge_key[0]].remove(edge_key)
         self._target_port_to_edges[edge_key[1]].remove(edge_key)
+        if edge is not None:  # (an invalid edge has no callback)
+            edge.source.unsubscribe(id(edge.target))
+            self._reset_unwired_input(edge, edge_key[1])
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -1024,10 +1053,11 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
             f"{input_node_name}.{input_port_value_name}",
         )
         edge = self._edges.pop(edge_key)
-        if edge is not None:
-            edge.source.unsubscribe(id(edge.target))
         self._source_port_to_edges[edge_key[0]].remove(edge_key)
         self._target_port_to_edges[edge_key[1]].remove(edge_key)
+        if edge is not None:
+            edge.source.unsubscribe(id(edge.target))
+            self._reset_unwired_input(edge, edge_key[1])
 
         if self._persist is not None:
             self._persist.update_edges(self._edges)
@@ -1161,8 +1191,13 @@ class BaseNodeGraph(BaseNode, Generic[TPersist]):
         source_key = f"{node_name}.{node_port_name}"
         edge_keys = self._source_port_to_edges.get(source_key)
         if edge_keys:
+            edges = self._edges
+            delivering = [(edge, key[1]) for key in edge_keys if (edge := edges[key]) is not None]
             self._invalidate_edges(edge_keys)
             self._missing_port_keys[node_name].outputs.add(source_key)
+            # (The ends stay: they no longer receive from this source)
+            for edge, target_key in delivering:
+                self._reset_unwired_input(edge, target_key)
 
     def restore_wiring_of_node_input(self, node_name: str, port: StaticTypeInputPort):
         """A node's input port came (back): it takes the dispatch flags kept

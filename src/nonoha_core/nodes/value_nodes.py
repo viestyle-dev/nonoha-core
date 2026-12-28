@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, ClassVar
 import numpy as np
 import logging
 import json
@@ -7,8 +7,9 @@ from nonoha_core.port import (
     StaticTypeInputPort,
     StaticTypeOutputPort,
 )
-from nonoha_core.node import BaseNode, NodeDoc, replace_node_input_port, replace_node_output_port
+from nonoha_core.node import BaseNode, NodeDoc, PropertyDescription, replace_node_input_port, replace_node_output_port
 from nonoha_core.data_type import (
+    NUMBER_DATA_TYPES,
     DataType,
     PortValueType,
     PropertyDataType,
@@ -1169,6 +1170,133 @@ class FullLikeNode(BaseNode):
         out = np.empty_like(values[0])
         out[...] = self._fill_value_ready
         self._output_out.dispatch([out])
+
+
+def _zeros_dtype(value_type: PortValueType) -> np.dtype:
+    """The numpy dtype of zeros of ``value_type``; refuses a type zeros are not defined for."""
+    dtype = data_type_to_numpy_dtype(value_type.data_type)
+    if dtype is None or not (
+        value_type.data_type in NUMBER_DATA_TYPES or value_type.data_type == DataType.Bool
+    ):
+        raise ValueError(f"Zeros are defined for numbers and bool, not {value_type.name}")
+    if any(d < 0 for d in value_type.shape):
+        raise ValueError(f"Zeros need a fixed shape: {value_type.name}")
+    return np.dtype(dtype)
+
+
+def _zero_row(value_type: PortValueType) -> np.ndarray:
+    """One read-only row of zeros of ``value_type``, shape (1, *shape)."""
+    row = np.zeros((1, *value_type.shape), _zeros_dtype(value_type))
+    row.setflags(write=False)
+    return row
+
+
+class ZerosNode(BaseNode):
+    # <https://numpy.org/doc/stable/reference/generated/numpy.zeros.html>
+    @classmethod
+    def describe(cls, properties=None):
+        return NodeDoc(
+            description=(
+                "Zeros of the configured type and shape. Like the other Value "
+                "nodes, one zero row is sent at activation and when the "
+                "properties change (dispatch_on_init), so a connected port has "
+                "a value at once. A value on dispatch sends one zero row per "
+                "row of that value (e.g. one frame per sample time of a block "
+                "clock), like np.zeros_like. The value is one zero row shown as "
+                "every row (np.broadcast_to, stride 0, read-only): it holds one "
+                "row whatever the number of rows, and the same value is sent "
+                "while that number stays."
+            ),
+            category="Value",
+            inputs={"dispatch": "Any value; its batch length is the number of rows"},
+            outputs={"zeros": "Zeros of shape (rows, *shape)"},
+        )
+
+    PROPERTIES: ClassVar[dict[str, PropertyDescription]] = {
+        "value_type": {
+            "description": "Data type and shape of one row (e.g. 'f32[2]')",
+            "data_type": "str",
+            "default_value": "f32",
+        },
+        "dispatch_on_init": {
+            "description": (
+                "Send one zero row at activation and when the properties change. "
+                "Set to false to send only on dispatch."
+            ),
+            "data_type": "bool",
+            "default_value": True,
+        },
+    }
+
+    def __init__(self, name: str):
+        super().__init__(name, "Zeros")
+
+        value_type = name_to_port_value_type(str(self.properties["value_type"]))
+
+        input_dispatch = StaticTypeInputPort("dispatch", [PortValueType(DataType.Any)])
+        input_dispatch.subscribe(id(self), self._on_input_dispatch)
+        output_zeros = StaticTypeOutputPort("zeros", [value_type])
+
+        self._value_type = value_type
+        # One zero row; every value sent is a read-only view of it with stride 0
+        # along the rows, so the memory is one row whatever the number of rows.
+        self._row = _zero_row(value_type)
+        # The value sent last, sent again while the number of rows stays.
+        self._zeros: np.ndarray = np.broadcast_to(self._row, (0, *value_type.shape))
+        self._input_dispatch = input_dispatch
+        self._output_zeros = output_zeros
+        self._dispatch_on_init = True
+
+        self.inputs[input_dispatch.name] = input_dispatch
+        self.outputs[output_zeros.name] = output_zeros
+
+    def activate(self):
+        # Like RealNumberValue: one row at activation, unless a dispatch already
+        # sent a value (e.g. while the edges were connected).
+        if self._dispatch_on_init and self._output_zeros.current_values is None:
+            self._output_zeros.dispatch([self._row])
+
+    def set_properties(self, properties: dict[str, PropertyDataType]):
+        value_type = self._value_type
+        if "value_type" in properties:
+            value_type_str = properties["value_type"]
+            if not isinstance(value_type_str, str):
+                raise ValueError("value_type must be a string")
+            value_type = name_to_port_value_type(value_type_str)
+
+        dispatch_on_init = self._dispatch_on_init
+        if "dispatch_on_init" in properties:
+            dispatch_on_init = bool(properties["dispatch_on_init"])
+
+        type_changed = value_type != self._value_type
+        if type_changed:
+            self._row = _zero_row(value_type)
+            self._zeros = np.broadcast_to(self._row, (0, *value_type.shape))
+            new_output_zeros = StaticTypeOutputPort("zeros", [value_type])
+            replace_node_output_port(self, self._output_zeros, new_output_zeros)
+            self._output_zeros = new_output_zeros
+
+        self._value_type = value_type
+        self._dispatch_on_init = dispatch_on_init
+        self.properties["value_type"] = value_type.name
+        self.properties["dispatch_on_init"] = dispatch_on_init
+
+        if self.parent_graph is not None:
+            self.parent_graph.notify_node_updated(self)
+
+        if type_changed and dispatch_on_init and self._is_active:
+            self._output_zeros.dispatch([self._row])
+            if self.parent_graph is not None:
+                self.parent_graph.flush_outputs()
+
+    def _on_input_dispatch(self, values: list[PortValue]):
+        count = len(values[0])
+        if count == 0:
+            return
+        zeros = self._zeros
+        if len(zeros) != count:
+            zeros = self._zeros = np.broadcast_to(self._row, (count, *self._value_type.shape))
+        self._output_zeros.dispatch([zeros])
 
 
 # class RealNumberRangeNode(BaseNode):

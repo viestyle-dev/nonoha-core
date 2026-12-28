@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -9,6 +10,7 @@ from nonoha_core.node import (
     BaseNodeGraph,
     Edge,
     NodeGraphPersist,
+    PropertyDescription,
     add_node_input_port,
     add_node_output_port,
     remove_node_input_port,
@@ -747,7 +749,8 @@ def test_each_kind_of_edge_is_made_and_removed_with_its_own_function():
     src.send(np.array([4.0], dtype=np.float32))
 
     assert list(graph.get_edges()) == [] and len(out) == 1
-    assert [float(v[0]) for v in snk._input.values_store] == [2.0, 1.0]
+    # (A slot no edge delivers into is back to "not yet received")
+    assert snk._input.values_store == [None, None] and snk._input.current_values is None
     assert persist.edge_writes == 6
 
 
@@ -1132,7 +1135,7 @@ def test_a_property_group_sets_its_properties_together_once_each_has_a_value():
     value of a dispatching key arrives, and hands over a dict of its own."""
 
     class Grouped(BaseNode):
-        PROPERTIES = {
+        PROPERTIES: ClassVar[dict[str, PropertyDescription]] = {
             key: {"description": "", "data_type": "f64", "default_value": 0.0}
             for key in ("a", "b", "c")
         }

@@ -806,7 +806,7 @@ def test_accumulator_slices_before_holding_and_flags_gaps():
     (["0:4"], "each dimension"),
 ])
 def test_a_slice_that_cannot_index_a_value_is_refused(bad, said):
-    graph, source, clock, inspector, session, sent = make()
+    _graph, source, _clock, inspector, session, sent = make()
     for batch in ("last", "since"):
         inspector.handle(session, {"op": "watch", "id": 1, "node": "Source_1", "port": "out", "batch": batch, "slice": bad})
         error = messages(sent, "error")[-1]
@@ -816,7 +816,7 @@ def test_a_slice_that_cannot_index_a_value_is_refused(bad, said):
 
 
 def test_a_refused_slice_does_not_stop_the_other_watches_of_the_port():
-    graph, source, clock, inspector, session, sent = make()
+    _graph, source, clock, inspector, session, sent = make()
     op = {"op": "watch", "node": "Source_1", "port": "out", "interval_ms": 50, "batch": "since"}
     inspector.handle(session, {**op, "id": 1})
     inspector.handle(session, {**op, "id": 2, "slice": [[0, 4, 0]]})
