@@ -255,7 +255,7 @@ class SlotEdge:
     (``index``) of ``target``: only an input port takes its values one by
     one. The edge's callback is on ``source``, keyed by ``id(target)``."""
 
-    __slots__ = ("source", "target", "index")
+    __slots__ = ("index", "source", "target")
 
     def __init__(self, source: StaticTypePort, target: StaticTypeInputPort, index: int):
         self.source = source

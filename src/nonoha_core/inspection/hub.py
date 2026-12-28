@@ -440,8 +440,8 @@ class Inspector:
             if current is not None:
                 try:
                     entry.held = (describe_values(current, max_elements), probe.count, self._clock())
-                except Exception:
-                    pass  # (no value in the row until a dispatch is taken)
+                except Exception:  # (no value in the row until a dispatch is taken)
+                    logger.debug("inspector: the current value of %s could not be described", ref, exc_info=True)
             if not session.client_paused:
                 probe.ask(entry)
             session.activity[pid] = entry
