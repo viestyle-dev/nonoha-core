@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797731185242,
+  "lastUpdate": 1798451730941,
   "repoUrl": "https://github.com/viestyle-dev/nonoha-core",
   "entries": {
     "nonoha-core Benchmark (macos-latest)": [
@@ -1650,6 +1650,156 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.00005899836326381656",
             "extra": "mean: 7.325593822325829 usec\nrounds: 117083"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "fivetwothreesix@gmail.com",
+            "name": "IOE",
+            "username": "ContentsViewer"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7763cd3bff731cc815782334ee6f3b137884af0d",
+          "message": "Merge pull request #10 from viestyle-dev/fix/unwire-resets-port\n\nFix/unwire resets port",
+          "timestamp": "2026-12-28T18:52:53+09:00",
+          "tree_id": "e6b20c5b6b75489b51b919fd101541830d3f81f4",
+          "url": "https://github.com/viestyle-dev/nonoha-core/commit/7763cd3bff731cc815782334ee6f3b137884af0d"
+        },
+        "date": 1798451729152,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "benchmarks/test_endian_conversion.py::test_frombuffer_big_to_native",
+            "value": 58630.089108918764,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000040810999799756586",
+            "extra": "mean: 17.056088694360874 usec\nrounds: 123717"
+          },
+          {
+            "name": "benchmarks/test_endian_conversion.py::test_astype_native_to_big",
+            "value": 80803.63165342638,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000010351974383250132",
+            "extra": "mean: 12.375681383840329 usec\nrounds: 129033"
+          },
+          {
+            "name": "benchmarks/test_endian_conversion.py::test_total_cost_convert_once",
+            "value": 3795.1386598462486,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00009253113494840003",
+            "extra": "mean: 263.49498388038154 usec\nrounds: 5149"
+          },
+          {
+            "name": "benchmarks/test_node_compute.py::test_add_node",
+            "value": 809285.6162205206,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000015852995215954838",
+            "extra": "mean: 1.235657696068001 usec\nrounds: 104352"
+          },
+          {
+            "name": "benchmarks/test_node_compute.py::test_fft_node",
+            "value": 72883.81932463618,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00014138209658792875",
+            "extra": "mean: 13.720466480301207 usec\nrounds: 126985"
+          },
+          {
+            "name": "benchmarks/test_node_compute.py::test_values_buffer_node",
+            "value": 139.2743178468693,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0035966372123525945",
+            "extra": "mean: 7.1800746574073315 msec\nrounds: 216"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_dispatch_10_callbacks",
+            "value": 1350412.1568364184,
+            "unit": "iter/sec",
+            "range": "stddev: 8.745125867437651e-7",
+            "extra": "mean: 740.5146606076314 nsec\nrounds: 171439"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_dispatch_100_callbacks",
+            "value": 298216.39744479867,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000034613570355873925",
+            "extra": "mean: 3.3532696678260456 usec\nrounds: 183218"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_dispatch_large_payload",
+            "value": 1338348.2338967803,
+            "unit": "iter/sec",
+            "range": "stddev: 9.497970762839796e-7",
+            "extra": "mean: 747.1896885076732 nsec\nrounds: 172652"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_receive_value_with_index",
+            "value": 7025426.503430619,
+            "unit": "iter/sec",
+            "range": "stddev: 1.3422507552770685e-7",
+            "extra": "mean: 142.34011266245005 nsec\nrounds: 91601"
+          },
+          {
+            "name": "benchmarks/test_port_dispatch.py::test_dispatch_chain_10",
+            "value": 173483.7848227951,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00001044450955190767",
+            "extra": "mean: 5.7642274810954195 usec\nrounds: 110596"
+          },
+          {
+            "name": "benchmarks/test_port_subscribe.py::test_subscribe_1000",
+            "value": 204.39830149747837,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0017211129694786284",
+            "extra": "mean: 4.892408560510161 msec\nrounds: 314"
+          },
+          {
+            "name": "benchmarks/test_port_subscribe.py::test_unsubscribe_middle",
+            "value": 662.0899697510022,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0009125218940372481",
+            "extra": "mean: 1.5103687499994578 msec\nrounds: 100"
+          },
+          {
+            "name": "benchmarks/test_port_subscribe.py::test_subscribe_unsubscribe_cycle",
+            "value": 8817.34775758774,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00006989159139168184",
+            "extra": "mean: 113.41278891256765 usec\nrounds: 11725"
+          },
+          {
+            "name": "benchmarks/test_serialization.py::test_to_bytes_f32_small",
+            "value": 586124.7339835681,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000024458353714222887",
+            "extra": "mean: 1.706121482373722 usec\nrounds: 96386"
+          },
+          {
+            "name": "benchmarks/test_serialization.py::test_to_bytes_f32_large",
+            "value": 234582.98382418463,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000009241311211290484",
+            "extra": "mean: 4.262883793606617 usec\nrounds: 176492"
+          },
+          {
+            "name": "benchmarks/test_serialization.py::test_to_bytes_multi_value",
+            "value": 190210.34776611786,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000064003307028503755",
+            "extra": "mean: 5.25733753049859 usec\nrounds: 145455"
+          },
+          {
+            "name": "benchmarks/test_serialization.py::test_to_bytes_string",
+            "value": 152375.5940803933,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000058167622546166894",
+            "extra": "mean: 6.562730770863479 usec\nrounds: 118232"
           }
         ]
       }
