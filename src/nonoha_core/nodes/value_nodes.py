@@ -1197,11 +1197,15 @@ class ZerosNode(BaseNode):
     def describe(cls, properties=None):
         return NodeDoc(
             description=(
-                "Zeros of the configured type and shape, one row per value of "
-                "dispatch (e.g. one frame per sample time of a block clock). "
-                "The value is one zero row shown as every row (np.broadcast_to, "
-                "stride 0, read-only): it holds one row whatever the number of "
-                "rows, and the same value is sent while that number stays."
+                "Zeros of the configured type and shape. Like the other Value "
+                "nodes, one zero row is sent at activation and when the "
+                "properties change (dispatch_on_init), so a connected port has "
+                "a value at once. A value on dispatch sends one zero row per "
+                "row of that value (e.g. one frame per sample time of a block "
+                "clock), like np.zeros_like. The value is one zero row shown as "
+                "every row (np.broadcast_to, stride 0, read-only): it holds one "
+                "row whatever the number of rows, and the same value is sent "
+                "while that number stays."
             ),
             category="Value",
             inputs={"dispatch": "Any value; its batch length is the number of rows"},
@@ -1213,6 +1217,14 @@ class ZerosNode(BaseNode):
             "description": "Data type and shape of one row (e.g. 'f32[2]')",
             "data_type": "str",
             "default_value": "f32",
+        },
+        "dispatch_on_init": {
+            "description": (
+                "Send one zero row at activation and when the properties change. "
+                "Set to false to send only on dispatch."
+            ),
+            "data_type": "bool",
+            "default_value": True,
         },
     }
 
@@ -1233,9 +1245,16 @@ class ZerosNode(BaseNode):
         self._zeros: np.ndarray = np.broadcast_to(self._row, (0, *value_type.shape))
         self._input_dispatch = input_dispatch
         self._output_zeros = output_zeros
+        self._dispatch_on_init = True
 
         self.inputs[input_dispatch.name] = input_dispatch
         self.outputs[output_zeros.name] = output_zeros
+
+    def activate(self):
+        # Like RealNumberValue: one row at activation, unless a dispatch already
+        # sent a value (e.g. while the edges were connected).
+        if self._dispatch_on_init and self._output_zeros.current_values is None:
+            self._output_zeros.dispatch([self._row])
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         value_type = self._value_type
@@ -1245,7 +1264,12 @@ class ZerosNode(BaseNode):
                 raise ValueError("value_type must be a string")
             value_type = name_to_port_value_type(value_type_str)
 
-        if value_type != self._value_type:
+        dispatch_on_init = self._dispatch_on_init
+        if "dispatch_on_init" in properties:
+            dispatch_on_init = bool(properties["dispatch_on_init"])
+
+        type_changed = value_type != self._value_type
+        if type_changed:
             self._row = _zero_row(value_type)
             self._zeros = np.broadcast_to(self._row, (0, *value_type.shape))
             new_output_zeros = StaticTypeOutputPort("zeros", [value_type])
@@ -1253,10 +1277,17 @@ class ZerosNode(BaseNode):
             self._output_zeros = new_output_zeros
 
         self._value_type = value_type
+        self._dispatch_on_init = dispatch_on_init
         self.properties["value_type"] = value_type.name
+        self.properties["dispatch_on_init"] = dispatch_on_init
 
         if self.parent_graph is not None:
             self.parent_graph.notify_node_updated(self)
+
+        if type_changed and dispatch_on_init and self._is_active:
+            self._output_zeros.dispatch([self._row])
+            if self.parent_graph is not None:
+                self.parent_graph.flush_outputs()
 
     def _on_input_dispatch(self, values: list[PortValue]):
         count = len(values[0])

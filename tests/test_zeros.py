@@ -2,7 +2,9 @@ import numpy as np
 import pytest
 
 from nonoha_core.data_type import name_to_port_value_type
+from nonoha_core.node import BaseNode, BaseNodeGraph
 from nonoha_core.nodes.value_nodes import ZerosNode
+from nonoha_core.port import StaticTypeInputPort
 
 
 def _capture(node: ZerosNode) -> list[list[np.ndarray]]:
@@ -161,3 +163,78 @@ def test_a_scalar_type_holds_one_value_whatever_the_number_of_rows():
 
     z = out[0][0]
     assert z.shape == (1000,) and z.strides == (0,) and not z.any()
+
+
+# --- dispatch_on_init: one zero row at activation, like the other Value nodes ---
+
+
+def test_zeros_send_one_row_at_activation():
+    node = ZerosNode("z")
+    node.set_properties({"value_type": "f32[2]"})
+
+    node._do_activate()
+
+    values = node.outputs["zeros"].current_values
+    assert values is not None
+    z = values[0]
+    assert z.shape == (1, 2) and z.dtype == np.float32 and not z.any()
+    assert not z.flags.writeable
+
+
+class _Sink(BaseNode):
+    def __init__(self, name: str):
+        super().__init__(name, "Sink")
+        self.received: list[list[np.ndarray]] = []
+        port = StaticTypeInputPort("in", [name_to_port_value_type("f32[2]")])
+        port.subscribe(id(self), self.received.append)
+        self.inputs[port.name] = port
+
+
+def test_a_port_connected_to_zeros_gets_the_row_at_once():
+    graph = BaseNodeGraph("g", {})
+    zeros = ZerosNode("z")
+    zeros.set_properties({"value_type": "f32[2]"})
+    sink = _Sink("snk")
+    graph.add_node(zeros)
+    graph.add_node(sink)
+    zeros._do_activate()
+
+    graph.connect_nodes("z", "zeros", "snk", "in")
+
+    assert len(sink.received) == 1
+    assert sink.received[0][0].shape == (1, 2)
+
+
+def test_zeros_send_the_new_row_when_the_type_changes():
+    node = ZerosNode("z")
+    node._do_activate()
+
+    node.set_properties({"value_type": "f64[3]"})
+
+    values = node.outputs["zeros"].current_values
+    assert values is not None
+    assert values[0].shape == (1, 3) and values[0].dtype == np.float64
+
+
+def test_zeros_send_nothing_at_activation_when_dispatch_on_init_is_false():
+    node = ZerosNode("z")
+    node.set_properties({"value_type": "f32[2]", "dispatch_on_init": False})
+    out = _capture(node)
+
+    node._do_activate()
+    node.set_properties({"value_type": "f64[3]"})
+
+    assert out == []
+    assert node.properties["dispatch_on_init"] is False
+
+
+def test_zeros_follow_the_dispatch_rows_after_the_initial_row():
+    node = ZerosNode("z")
+    node.set_properties({"value_type": "f32[2]"})
+    out = _capture(node)
+    node._do_activate()
+
+    node.inputs["dispatch"].dispatch([_times(2400)])
+
+    assert [z.shape for (z,) in out] == [(1, 2), (2400, 2)]
+    assert np.shares_memory(out[0][0], out[1][0])  # the same zero row

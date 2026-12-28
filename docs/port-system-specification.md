@@ -135,15 +135,28 @@ graph.connect_nodes("a", "out", "mix", "in.0")   # a's latest values fill in.0
 b.send(...)                               # mix fires with a's and b's values
 ```
 
-To take one source out while the others go on, connect a `Zeros` node in
-its place (its `dispatch` from the same trigger as the source). It sends
-zeros of shape `(rows, *shape)`, rows being the batch length of `dispatch`
-(it may carry meaning, as the samples of an audio block do). The value is
-one zero row shown as every row (`np.broadcast_to`, stride 0 along the
-batch, read-only): it holds one row whatever the number of rows, and the
-same value is sent while that number stays, so nothing is made per
-dispatch. A node that sums its inputs may add it as any array, or skip a
-value whose batch stride is 0 and whose one row is zero.
+To take one source out while the others go on, connect a value in its
+place before the edge is removed. A slot without the dispatch flag keeps
+the latest value it was given, so a value sent once is enough:
+
+- `EmptyValue` sends a value with no rows (shape `(0, *shape)`) when it is
+  made, and an edge made to it passes that value on at once. It says "no
+  value now"; a node that sums its inputs skips it, and nothing is sent per
+  dispatch.
+- `Zeros` sends one zero row at activation and when its properties change
+  (`dispatch_on_init`, as the other Value nodes). A value on its `dispatch`
+  sends zeros of shape `(rows, *shape)`, rows being the batch length of that
+  value (it may carry meaning, as the samples of an audio block do), like
+  `np.zeros_like`. The value is one zero row shown as every row
+  (`np.broadcast_to`, stride 0 along the batch, read-only): it holds one row
+  whatever the number of rows, and the same value is sent while that number
+  stays. A node that sums its inputs may add it as any array, or skip a
+  value whose batch stride is 0 and whose one row is zero.
+
+A slot that has the dispatch flag fires the node, so a value sent once
+there fires it once only. To free such a slot, connect `Zeros` with its
+`dispatch` from the same trigger as the source, or move the flag to another
+slot.
 
 ## Batch Dimension Concept
 
